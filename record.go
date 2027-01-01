@@ -7,7 +7,7 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/gomodule/redigo/redis"
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -101,7 +101,7 @@ func decodeEntry(body []byte, pttl int64, start time.Time, target reflect.Type) 
 		e.freshUntil = start.Add(time.Minute)
 		e.serveUntil = e.freshUntil
 	} else {
-		return nil, redis.ErrNil
+		return nil, redis.Nil
 	}
 	if !e.serveUntil.IsZero() && (e.freshUntil.IsZero() || e.freshUntil.After(e.serveUntil)) {
 		e.freshUntil = e.serveUntil

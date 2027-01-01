@@ -3,8 +3,6 @@ package cache
 import (
 	"context"
 	"time"
-
-	"github.com/gomodule/redigo/redis"
 )
 
 type options struct {
@@ -14,7 +12,6 @@ type options struct {
 	allowStale     bool
 	disabled       bool
 	redisTTLFactor int
-	getConn        func() redis.Conn
 	metric         metrics
 	onError        func(ctx context.Context, err error)
 	debugLog       bool
@@ -55,13 +52,6 @@ func Disabled(disabled bool) Option {
 func RedisTTLFactor(redisTTLFactor int) Option {
 	return func(o *options) {
 		o.redisTTLFactor = redisTTLFactor
-	}
-}
-
-// GetConn supplies Redis connections. The application owns the pool.
-func GetConn(getConn func() redis.Conn) Option {
-	return func(o *options) {
-		o.getConn = getConn
 	}
 }
 

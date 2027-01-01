@@ -3,8 +3,8 @@
 A Go read-through cache with bounded process-local storage and a shared Redis tier. Go 1.27 or newer is required. Each `GetObject` call supplies its loader.
 
 ```go
-// pool is an application-owned Redis connection pool.
-c := cache.New(cache.GetConn(pool.Get))
+// rdb is an application-owned *redis.Client.
+c := cache.New(rdb)
 defer c.Close()
 
 key := productKey(shopID, productID)
@@ -29,21 +29,20 @@ A loader can run after its initiating request returns. Give it an independent ti
 ## Connection pool
 
 ```go
-pool := &redis.Pool{
-    MaxIdle: 8, MaxActive: 32, Wait: false,
-    Dial: func() (redis.Conn, error) {
-        return redis.Dial("tcp", "127.0.0.1:6379",
-            redis.DialConnectTimeout(time.Second),
-            redis.DialReadTimeout(time.Second),
-            redis.DialWriteTimeout(time.Second))
-    },
-}
-defer pool.Close()
-c := cache.New(cache.GetConn(pool.Get))
+rdb := redis.NewClient(&redis.Options{
+    Addr: "127.0.0.1:6379",
+    ContextTimeoutEnabled: true,
+    DialTimeout: 100 * time.Millisecond,
+    DialerRetries: 1,
+    PoolTimeout: 100 * time.Millisecond,
+    MaxRetries: -1, // disable retries for predictable fallback
+})
+defer rdb.Close()
+c := cache.New(rdb)
 defer c.Close()
 ```
 
-Reserve pool capacity for the subscription. `Wait: false` makes pool exhaustion visible to the cache. With `Wait: true`, `pool.Get` can block independently of a caller's context. A caller may stop waiting, but the shared operation cannot interrupt that callback.
+The application controls connection pool sizing and dial behavior.
 
 ## Read behavior
 
@@ -64,6 +63,8 @@ err := c.GetObject(ctx, key, &product, 5*time.Minute, loadProduct, cache.AllowSt
 
 Concurrent same-key reads within one client share a load. Each caller receives an independent value. Canceling a waiter does not cancel shared work or modify that caller's destination later. Pass a non-nil pointer as destination. Loader errors are not cached. Corrupt Redis records are reported and reloaded.
 
+The cache shares the supplied client pool through a timeout clone; it never closes that pool. Read and claim share a 100 ms context budget, and the clone limits each socket read and write to 100 ms. `ContextTimeoutEnabled` must be enabled to apply the remaining context deadline to socket I/O. Pool acquisition, dial timeout, retry count and retry backoff are controlled by the application client; default retries and dial behavior can exceed 100 ms. For predictable fallback, configure those values explicitly as above. Redis commands can be retried if the client enables retries; `Delete` can have succeeded even if its final result is an error.
+
 ## Values and expiration
 
 Ordinary structs use JSON for Redis and `github.com/seaguest/deepcopy` for local snapshots. Protobuf messages use ProtoJSON and `proto.Clone`. Values must be serializable and support lossless copying. Types with private fields should implement `DeepCopy() any` for local copies. If those fields affect the cached value, they must also survive a JSON round trip. A successful `nil` result resets the destination to its zero value. A Protobuf explicit null remains distinct from a nil message. Non-nil empty collections remain empty.
@@ -74,7 +75,7 @@ TTL must be zero or a non-negative whole number of seconds whose retention calcu
 
 Redis errors go to `OnError`, or to the default logger when no callback is supplied. L1 remains usable within its deadline during an outage. Pub/Sub is best effort. A disconnected instance may serve stale data within the allowed window. Subscription confirmation clears L1 and detaches earlier loads. This cache is unsuitable for authorization, quotas or other decisions requiring immediate revocation.
 
-Call `Delete` after the source update commits. A delete error can mean Redis deletion succeeded but publishing failed. Do not repeat the source transaction on that basis. `Disabled(true)` bypasses cache reads while `Delete` still invalidates shared data. `Close` stops cache-owned work without closing the application pool. A user loader or connection callback that blocks indefinitely cannot be forcibly stopped.
+Call `Delete` after the source update commits. A delete error can mean Redis deletion succeeded but publishing failed. Do not repeat the source transaction on that basis. `Disabled(true)` bypasses cache reads while `Delete` still invalidates shared data. `Close` stops cache-owned work without closing the application pool. A user loader that blocks indefinitely cannot be forcibly stopped.
 
 Use Redis **6.2 or newer** with a standalone or Sentinel-managed primary. The required commands are `GET`, `PTTL`, `SET`, `DEL`, `EVAL`, `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PUNSUBSCRIBE`, `PING`, `ECHO` and `TIME`. Redis Cluster is not supported.
 

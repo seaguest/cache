@@ -122,7 +122,9 @@ func (c *client) runLoad(key string, target reflect.Type, ttl time.Duration, loa
 }
 
 func (c *client) prepareLoad(key string, target reflect.Type, work *load) (*entry, string) {
-	value, err := c.readRedis(key, target)
+	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
+	defer cancel()
+	value, err := c.readRedis(ctx, key, target)
 	if err != nil {
 		c.report("read Redis", err)
 	} else if value != nil {
@@ -143,7 +145,7 @@ func (c *client) prepareLoad(key string, target reflect.Type, work *load) (*entr
 		return nil, ""
 	default:
 	}
-	marker, value, err := c.claim(key, target)
+	marker, value, err := c.claim(ctx, key, target)
 	if err != nil {
 		if !errors.Is(err, errInvalidRecord) {
 			c.report("claim Redis fill", err)

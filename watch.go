@@ -1,10 +1,10 @@
 package cache
 
 import (
-	"errors"
+	"context"
 	"time"
 
-	"github.com/gomodule/redigo/redis"
+	"github.com/redis/go-redis/v9"
 )
 
 func (c *client) watchInvalidations() {
@@ -15,84 +15,58 @@ func (c *client) watchInvalidations() {
 			return
 		default:
 		}
-		conn := c.options.getConn()
-		if conn == nil {
-			c.report("acquire subscription", errors.New("nil Redis connection"))
-			if !c.waitReconnect() {
-				return
+		ps := c.rdb.Subscribe(context.Background(), c.deleteChannel())
+		finished := make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(10 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-c.done:
+					_ = ps.Close()
+					return
+				case <-finished:
+					return
+				case <-ticker.C:
+					_ = ps.Ping(context.Background())
+				}
 			}
-			continue
-		}
+		}()
+		err := c.receiveInvalidations(ps)
+		close(finished)
+		_ = ps.Close()
 		select {
 		case <-c.done:
-			conn.Close()
 			return
 		default:
 		}
-		ps := redis.PubSubConn{Conn: conn}
-		err := ps.Subscribe(c.deleteChannel())
-		if err == nil {
-			err = c.receiveInvalidations(ps)
-		}
-		conn.Close()
-		if err != nil {
-			c.report("subscribe", err)
-		}
-		if !c.waitReconnect() {
+		c.report("subscribe", err)
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-c.done:
+			timer.Stop()
 			return
+		case <-timer.C:
 		}
 	}
 }
 
-func (c *client) waitReconnect() bool {
-	t := time.NewTimer(time.Second)
-	defer t.Stop()
-	select {
-	case <-c.done:
-		return false
-	case <-t.C:
-		return true
-	}
-}
-
-func (c *client) receiveInvalidations(ps redis.PubSubConn) error {
-	stop := make(chan struct{})
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		t := time.NewTicker(10 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-c.done:
-				_ = ps.Unsubscribe()
-				return
-			case <-stop:
-				return
-			case <-t.C:
-				if err := ps.Ping(""); err != nil {
-					return
-				}
-			}
-		}
-	}()
-	defer func() { close(stop); <-finished }()
+func (c *client) receiveInvalidations(ps *redis.PubSub) error {
 	for {
-		switch v := ps.ReceiveWithTimeout(25 * time.Second).(type) {
-		case redis.Subscription:
+		msg, err := ps.ReceiveTimeout(context.Background(), 25*time.Second)
+		if err != nil {
+			return err
+		}
+		switch v := msg.(type) {
+		case *redis.Subscription:
 			if v.Kind == "subscribe" {
 				c.mu.Lock()
 				c.mem.clear()
 				c.loads = make(map[string]*load)
 				c.mu.Unlock()
 			}
-			if v.Kind == "unsubscribe" {
-				return nil
-			}
-		case redis.Message:
-			c.invalidate(string(v.Data))
-		case error:
-			return v
+		case *redis.Message:
+			c.invalidate(v.Payload)
 		}
 	}
 }

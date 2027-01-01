@@ -11,8 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gomodule/redigo/redis"
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/protobuf/types/known/structpb"
+	"strings"
 )
 
 type fakeValue struct {
@@ -30,13 +31,35 @@ type fakeStore struct {
 	fills       int
 }
 type fakeConn struct{ s *fakeStore }
+type fakeHook struct {
+	fn func(context.Context, string, ...any) (any, error)
+}
 
-func (c fakeConn) Close() error                   { return nil }
-func (c fakeConn) Err() error                     { return nil }
-func (c fakeConn) Do(string, ...any) (any, error) { panic("unexpected Do") }
-func (c fakeConn) Send(string, ...any) error      { return nil }
-func (c fakeConn) Flush() error                   { return nil }
-func (c fakeConn) Receive() (any, error)          { return nil, nil }
+func (h fakeHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h fakeHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h fakeHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		args := cmd.Args()
+		value, err := h.fn(ctx, strings.ToUpper(args[0].(string)), args[1:]...)
+		switch c := cmd.(type) {
+		case *redis.Cmd:
+			c.SetVal(value)
+		case *redis.IntCmd:
+			if value != nil {
+				c.SetVal(value.(int64))
+			}
+		}
+		cmd.SetErr(err)
+		return err
+	}
+}
+func fakeClient(fn func(context.Context, string, ...any) (any, error)) *redis.Client {
+	r := redis.NewClient(&redis.Options{Addr: "unused"})
+	r.AddHook(fakeHook{fn: fn})
+	return r
+}
 func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -54,14 +77,14 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, 
 			return nil, -2
 		}
 		if v.expires.IsZero() {
-			return v.data, -1
+			return string(v.data), -1
 		}
 		d := time.Until(v.expires)
 		if d <= 0 {
 			delete(s.data, key)
 			return nil, -2
 		}
-		return v.data, d.Milliseconds()
+		return string(v.data), d.Milliseconds()
 	}
 	switch cmd {
 	case "DEL":
@@ -101,7 +124,7 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, 
 			}
 			key, mk := args[2].(string), args[3].(string)
 			v, _ := get(mk)
-			if v == nil || string(v.([]byte)) != args[4].(string) {
+			if v == nil || v.(string) != args[4].(string) {
 				return int64(0), nil
 			}
 			ttl := args[6].(int64)
@@ -123,12 +146,12 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, 
 }
 func newTestClient() (*client, *fakeStore) {
 	s := &fakeStore{data: map[string]fakeValue{}}
-	opts := newOptions(GetConn(func() redis.Conn { return fakeConn{s} }), OnError(func(context.Context, error) {}))
+	opts := newOptions(OnError(func(context.Context, error) {}))
 	opts.namespace = "test"
 	opts.separator = "#"
 	opts.redisTTLFactor = 4
 	opts.allowStale = true
-	c := &client{options: opts, mem: newLocal(), loads: map[string]*load{}, done: make(chan struct{})}
+	c := &client{rdb: fakeClient(fakeConn{s}.DoContext), options: opts, mem: newLocal(), loads: map[string]*load{}, done: make(chan struct{})}
 	c.metric.prefix = "test:"
 	c.metric.separator = "#"
 	return c, s
@@ -352,7 +375,11 @@ func TestFillDeadlineIncludesConnectionWait(t *testing.T) {
 	key := c.namespacedKey("deadline")
 	s.data[markerKey(key)] = fakeValue{data: []byte("id"), expires: time.Now().Add(time.Hour)}
 	entered, release := make(chan struct{}), make(chan struct{})
-	c.options.getConn = func() redis.Conn { close(entered); <-release; return fakeConn{s} }
+	c.rdb = fakeClient(func(ctx context.Context, cmd string, args ...any) (any, error) {
+		close(entered)
+		<-release
+		return fakeConn{s}.DoContext(ctx, cmd, args...)
+	})
 	deadline := time.Now().Add(50 * time.Millisecond)
 	result := make(chan error, 1)
 	go func() {
@@ -376,7 +403,7 @@ func TestFillDeadlineIncludesConnectionWait(t *testing.T) {
 func TestDeleteCanceledOrClosedDoesNotAcquire(t *testing.T) {
 	c, _ := newTestClient()
 	var gets atomic.Int32
-	c.options.getConn = func() redis.Conn { gets.Add(1); return nil }
+	c.rdb = fakeClient(func(context.Context, string, ...any) (any, error) { gets.Add(1); return nil, errors.New("unexpected") })
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if !errors.Is(c.Delete(ctx, "x"), context.Canceled) {
@@ -552,7 +579,8 @@ func TestInvalidRecordAndTypeMismatch(t *testing.T) {
 
 func TestDisabledCanceledWaitDoesNotWriteLater(t *testing.T) {
 	var gets atomic.Int32
-	c := New(Disabled(true), GetConn(func() redis.Conn { gets.Add(1); return nil })).(*client)
+	rdb := fakeClient(func(context.Context, string, ...any) (any, error) { gets.Add(1); return nil, errors.New("unexpected") })
+	c := New(rdb, Disabled(true)).(*client)
 	defer c.Close()
 	start, release := make(chan struct{}), make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -910,7 +938,16 @@ func TestDeleteFailurePreservesResultBoundary(t *testing.T) {
 func TestCloseWhileConnectionAcquisitionBlocked(t *testing.T) {
 	c, s := newTestClient()
 	entered, release := make(chan struct{}), make(chan struct{})
-	c.options.getConn = func() redis.Conn { close(entered); <-release; return fakeConn{s} }
+	c.rdb = fakeClient(func(ctx context.Context, cmd string, args ...any) (any, error) {
+		close(entered)
+		<-release
+		select {
+		case <-c.done:
+			return nil, errClosed
+		default:
+		}
+		return fakeConn{s}.DoContext(ctx, cmd, args...)
+	})
 	result := make(chan error, 1)
 	go func() {
 		var dst string
@@ -1213,7 +1250,7 @@ func testNilShape[T any](t *testing.T, seed func() *T, zero func(*T) bool) {
 	waitFill(writer, "shape")
 	reader, _ := newTestClient()
 	defer reader.Close()
-	reader.options.getConn = func() redis.Conn { return fakeConn{store} }
+	reader.rdb = fakeClient(fakeConn{store}.DoContext)
 	var loads atomic.Int32
 	unexpected := func() (any, error) { loads.Add(1); return seed(), nil }
 	store.mu.Lock()

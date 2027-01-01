@@ -10,8 +10,6 @@ import (
 	"log/slog"
 	"reflect"
 	"time"
-
-	"github.com/gomodule/redigo/redis"
 )
 
 const redisTimeout = 100 * time.Millisecond
@@ -61,30 +59,6 @@ func newFillMarker() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-func (c *client) redisDo(ctx context.Context, command string, args ...any) (any, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	select {
-	case <-c.done:
-		return nil, errClosed
-	default:
-	}
-	conn := c.options.getConn()
-	if conn == nil {
-		return nil, errors.New("cache: nil Redis connection")
-	}
-	defer conn.Close()
-	select {
-	case <-c.done:
-		return nil, errClosed
-	default:
-	}
-	timed, cancel := context.WithTimeout(ctx, redisTimeout)
-	defer cancel()
-	return redis.DoContext(conn, timed, command, args...)
-}
-
 func (c *client) report(operation string, err error) {
 	if err == nil || errors.Is(err, errClosed) {
 		return
@@ -96,13 +70,9 @@ func (c *client) report(operation string, err error) {
 	slog.Warn("cache operation failed", "operation", operation)
 }
 
-func (c *client) readRedis(key string, target reflect.Type) (*entry, error) {
+func (c *client) readRedis(ctx context.Context, key string, target reflect.Type) (*entry, error) {
 	start := time.Now()
-	reply, err := c.redisDo(context.Background(), "EVAL", redisReadScript, 1, key)
-	if err != nil {
-		return nil, err
-	}
-	vals, err := redis.Values(reply, nil)
+	vals, err := c.rdb.Eval(ctx, redisReadScript, []string{key}).Slice()
 	if err != nil {
 		return nil, err
 	}
@@ -113,15 +83,7 @@ func (c *client) readRedis(key string, target reflect.Type) (*entry, error) {
 		c.metric.finish(key, MetricTypeGetRedisMiss, nil, start)
 		return nil, nil
 	}
-	body, err := redis.Bytes(vals[0], nil)
-	if err != nil {
-		return nil, err
-	}
-	ttl, err := redis.Int64(vals[1], nil)
-	if err != nil {
-		return nil, err
-	}
-	e, decodeErr := decodeEntry(body, ttl, start, target)
+	e, decodeErr := decodeRedisEntry(vals[0], vals[1], start, target)
 	if decodeErr != nil {
 		return nil, decodeErr
 	}
@@ -136,39 +98,27 @@ func (c *client) readRedis(key string, target reflect.Type) (*entry, error) {
 	return e, nil
 }
 
-func (c *client) claim(key string, target reflect.Type) (string, *entry, error) {
+func (c *client) claim(ctx context.Context, key string, target reflect.Type) (string, *entry, error) {
 	marker, err := newFillMarker()
 	if err != nil {
 		return "", nil, err
 	}
 	start := time.Now()
-	reply, err := c.redisDo(context.Background(), "EVAL", redisClaimScript, 2, key, markerKey(key), marker, markerTTL)
-	if err != nil {
-		return "", nil, err
-	}
-	vals, err := redis.Values(reply, nil)
+	vals, err := c.rdb.Eval(ctx, redisClaimScript, []string{key, markerKey(key)}, marker, markerTTL).Slice()
 	if err != nil {
 		return "", nil, err
 	}
 	if len(vals) != 3 {
 		return "", nil, errors.New("cache: invalid Redis claim response")
 	}
-	marker, err = redis.String(vals[0], nil)
-	if err != nil {
-		return "", nil, err
+	marker, ok := vals[0].(string)
+	if !ok {
+		return "", nil, errors.New("cache: invalid Redis marker")
 	}
 	if vals[1] == nil {
 		return marker, nil, nil
 	}
-	body, err := redis.Bytes(vals[1], nil)
-	if err != nil {
-		return "", nil, err
-	}
-	ttl, err := redis.Int64(vals[2], nil)
-	if err != nil {
-		return "", nil, err
-	}
-	e, err := decodeEntry(body, ttl, start, target)
+	e, err := decodeRedisEntry(vals[1], vals[2], start, target)
 	if err != nil {
 		return marker, nil, err
 	}
@@ -187,11 +137,12 @@ func (c *client) fillRedis(key, marker string, body []byte, freshUntil, deadline
 			return false, nil
 		}
 	}
-	reply, err := c.redisDo(context.Background(), "EVAL", redisFillScript, 2, key, markerKey(key), marker, body, millis, freshUntil.UnixMilli())
+	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
+	defer cancel()
+	v, err := c.rdb.Eval(ctx, redisFillScript, []string{key, markerKey(key)}, marker, body, millis, freshUntil.UnixMilli()).Int64()
 	if err != nil {
 		return false, err
 	}
-	v, err := redis.Int(reply, nil)
 	if err == nil && v == 1 {
 		c.metric.finish(key, MetricTypeSetRedis, nil, started)
 	}
@@ -213,12 +164,14 @@ func (c *client) Delete(ctx context.Context, key string) (err error) {
 	c.invalidate(name)
 	defer c.invalidate(name)
 	delMetric := c.metric.start()
-	_, err = c.redisDo(ctx, "DEL", name, markerKey(name))
+	timed, cancel := context.WithTimeout(ctx, redisTimeout)
+	defer cancel()
+	err = c.rdb.Del(timed, name, markerKey(name)).Err()
 	c.metric.finish(name, MetricTypeDeleteRedis, &err, delMetric)
 	if err != nil {
 		return err
 	}
-	_, err = c.redisDo(ctx, "PUBLISH", c.deleteChannel(), name)
+	err = c.rdb.Publish(timed, c.deleteChannel(), name).Err()
 	if err != nil && c.options.onError != nil {
 		c.options.onError(ctx, err)
 	}
@@ -232,4 +185,16 @@ func (c *client) invalidate(name string) {
 	delete(c.loads, name)
 	c.mu.Unlock()
 	c.metric.finish(name, MetricTypeDeleteMem, nil, started)
+}
+
+func decodeRedisEntry(raw, rawTTL any, start time.Time, target reflect.Type) (*entry, error) {
+	body, ok := raw.(string)
+	if !ok {
+		return nil, fmt.Errorf("cache: invalid Redis value %T", raw)
+	}
+	ttl, ok := rawTTL.(int64)
+	if !ok {
+		return nil, fmt.Errorf("cache: invalid Redis TTL %T", rawTTL)
+	}
+	return decodeEntry([]byte(body), ttl, start, target)
 }

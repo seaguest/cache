@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gomodule/redigo/redis"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -142,7 +141,7 @@ func (c timeoutConn) DoContext(ctx context.Context, _ string, _ ...any) (any, er
 func BenchmarkTimeout(b *testing.B) {
 	c, s := newTestClient()
 	defer c.Close()
-	c.options.getConn = func() redis.Conn { return timeoutConn{fakeConn{s}} }
+	c.rdb = fakeClient(timeoutConn{fakeConn{s}}.DoContext)
 	var loads atomic.Int64
 	loader := func() (any, error) { loads.Add(1); return "value", nil }
 	b.ReportAllocs()

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/seaguest/deepcopy"
 	"google.golang.org/protobuf/proto"
 )
@@ -33,6 +34,7 @@ type Cache interface {
 
 type client struct {
 	options   options
+	rdb       *redis.Client
 	mem       *local
 	metric    metrics
 	logger    *slog.Logger
@@ -44,8 +46,8 @@ type client struct {
 	closeOnce sync.Once
 }
 
-// New constructs a cache. GetConn is required and the caller owns its pool.
-func New(options ...Option) Cache {
+// New constructs a cache. The caller owns and closes rdb.
+func New(rdb *redis.Client, options ...Option) Cache {
 	opts := newOptions(options...)
 	if opts.namespace == "" {
 		opts.namespace = defaultNamespace
@@ -64,10 +66,10 @@ func New(options ...Option) Cache {
 	} else if opts.cleanInterval < time.Second {
 		panic("CleanInterval must be second at least")
 	}
-	if opts.getConn == nil {
-		panic("GetConn is nil")
+	if rdb == nil {
+		panic("Redis client is nil")
 	}
-	c := &client{options: opts, mem: newLocal(), loads: make(map[string]*load), done: make(chan struct{})}
+	c := &client{rdb: rdb.WithTimeout(redisTimeout), options: opts, mem: newLocal(), loads: make(map[string]*load), done: make(chan struct{})}
 	if opts.debugLog {
 		c.logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}

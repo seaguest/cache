@@ -4,16 +4,14 @@ import (
 	"context"
 	"time"
 
-	"github.com/gomodule/redigo/redis"
+	"github.com/redis/go-redis/v9"
 	"github.com/seaguest/cache"
 )
 
 func ExampleNew() {
-	pool := &redis.Pool{MaxIdle: 4, MaxActive: 16, Wait: false,
-		Dial: func() (redis.Conn, error) { return redis.Dial("tcp", "localhost:6379") },
-	}
-	defer pool.Close()
-	c := cache.New(cache.GetConn(pool.Get))
+	rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true, MaxRetries: -1})
+	defer rdb.Close()
+	c := cache.New(rdb)
 	defer c.Close()
 	ctx := context.Background()
 	var value string
