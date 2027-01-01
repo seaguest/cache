@@ -11,7 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
- "strings"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
