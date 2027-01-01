@@ -364,3 +364,192 @@ func TestPoolExhaustionWaitModes(t *testing.T) {
 		})
 	}
 }
+
+func TestPublishedLoadExpiryAndFillMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		factor int
+		strict bool
+	}{{"strict_freshness", 4, true}, {"default_retention", 1, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := integrationPool(t)
+			c, _ := newTestClient()
+			defer c.Close()
+			c.options.Namespace = fmt.Sprintf("expired-%s-%d", tc.name, time.Now().UnixNano())
+			c.options.RedisTTLFactor = tc.factor
+			entered, releaseFill := make(chan struct{}), make(chan struct{})
+			var checkouts atomic.Int32
+			c.options.GetConn = func() redis.Conn {
+				if checkouts.Add(1) == 3 {
+					close(entered)
+					<-releaseFill
+				}
+				return p.Get()
+			}
+			var calls atomic.Int32
+			var first string
+			if err := c.GetObject(context.Background(), "key", &first, time.Second, func() (any, error) { calls.Add(1); return "old", nil }); err != nil || first != "old" {
+				t.Fatalf("first=%q err=%v", first, err)
+			}
+			<-entered
+			c.mu.Lock()
+			old := c.loads[c.namespacedKey("key")]
+			c.mu.Unlock()
+			var joined string
+			if err := c.GetObject(context.Background(), "key", &joined, time.Second, func() (any, error) { calls.Add(1); return "unexpected", nil }); err != nil || joined != "old" || calls.Load() != 1 {
+				t.Fatalf("joined=%q calls=%d err=%v", joined, calls.Load(), err)
+			}
+			deadline := old.result.serveUntil
+			if tc.strict {
+				deadline = old.result.freshUntil
+			}
+			if d := time.Until(deadline.Add(20 * time.Millisecond)); d > 0 {
+				<-time.After(d)
+			}
+			started, releaseNew := make(chan struct{}), make(chan struct{})
+			result := make(chan error, 1)
+			var fresh string
+			go func() {
+				var opts []Option
+				if tc.strict {
+					opts = append(opts, GetPolicy(GetPolicyReloadOnExpiry))
+				}
+				result <- c.GetObject(context.Background(), "key", &fresh, time.Second, func() (any, error) { calls.Add(1); close(started); <-releaseNew; return "new", nil }, opts...)
+			}()
+			<-started
+			c.mu.Lock()
+			newer := c.loads[c.namespacedKey("key")]
+			c.mu.Unlock()
+			if newer == old {
+				t.Fatal("expired work reused")
+			}
+			// The old fill resumes first, after freshness expired, and must not
+			// consume the marker held by the new load.
+			close(releaseFill)
+			<-old.done
+			close(releaseNew)
+			if err := <-result; err != nil || fresh != "new" {
+				t.Fatalf("fresh=%q err=%v", fresh, err)
+			}
+			<-newer.done
+			conn := p.Get()
+			raw, err := redis.Bytes(conn.Do("GET", c.namespacedKey("key")))
+			conn.Close()
+			var persisted struct {
+				Object string `json:"object"`
+			}
+			if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.Object != "new" {
+				t.Fatalf("shared=%s err=%v", raw, err)
+			}
+			c.mem.clear()
+			var cold string
+			if err := c.GetObject(context.Background(), "key", &cold, time.Second, func() (any, error) { calls.Add(1); return "unexpected", nil }); err != nil || cold != "new" || calls.Load() != 2 {
+				t.Fatalf("cold=%q calls=%d err=%v", cold, calls.Load(), err)
+			}
+		})
+	}
+}
+
+func TestRedisConcurrentFillsFirstWriterWins(t *testing.T) {
+	p := integrationPool(t)
+	ns := fmt.Sprintf("racing-%d", time.Now().UnixNano())
+	makeClient := func() *client { c, _ := newTestClient(); c.options.Namespace = ns; c.options.GetConn = p.Get; return c }
+	a, b, third := makeClient(), makeClient(), makeClient()
+	defer a.Close()
+	defer b.Close()
+	defer third.Close()
+	aStarted, bStarted := make(chan struct{}), make(chan struct{})
+	aRelease, bRelease := make(chan struct{}), make(chan struct{})
+	aDone, bDone := make(chan error, 1), make(chan error, 1)
+	go func() {
+		var x string
+		aDone <- a.GetObject(context.Background(), "k", &x, time.Minute, func() (any, error) { close(aStarted); <-aRelease; return "late", nil })
+	}()
+	<-aStarted
+	a.mu.Lock()
+	aw := a.loads[a.namespacedKey("k")]
+	a.mu.Unlock()
+	go func() {
+		var x string
+		bDone <- b.GetObject(context.Background(), "k", &x, time.Minute, func() (any, error) { close(bStarted); <-bRelease; return "winner", nil })
+	}()
+	<-bStarted
+	b.mu.Lock()
+	bw := b.loads[b.namespacedKey("k")]
+	b.mu.Unlock()
+	close(bRelease)
+	if err := <-bDone; err != nil {
+		t.Fatal(err)
+	}
+	<-bw.done
+	close(aRelease)
+	if err := <-aDone; err != nil {
+		t.Fatal(err)
+	}
+	<-aw.done
+	if a.mem.get(a.namespacedKey("k")) != nil {
+		t.Fatal("loser installed locally")
+	}
+	conn := p.Get()
+	raw, err := redis.Bytes(conn.Do("GET", a.namespacedKey("k")))
+	conn.Close()
+	var item struct {
+		Object string `json:"object"`
+	}
+	if err != nil || json.Unmarshal(raw, &item) != nil || item.Object != "winner" {
+		t.Fatalf("shared=%s err=%v", raw, err)
+	}
+	var value string
+	var calls atomic.Int32
+	if err := third.GetObject(context.Background(), "k", &value, time.Minute, func() (any, error) { calls.Add(1); return "unexpected", nil }); err != nil || value != "winner" || calls.Load() != 0 {
+		t.Fatalf("value=%q calls=%d err=%v", value, calls.Load(), err)
+	}
+}
+
+func TestRedisReconnectAfterMissedDeleteZeroTTL(t *testing.T) {
+	p := integrationPool(t)
+	ns := fmt.Sprintf("missed-%d", time.Now().UnixNano())
+	var block atomic.Bool
+	entered, release := make(chan struct{}), make(chan struct{})
+	c := New(GetConn(func() redis.Conn {
+		if block.CompareAndSwap(true, false) {
+			close(entered)
+			<-release
+		}
+		return p.Get()
+	}), Namespace(ns), OnError(func(context.Context, error) {})).(*client)
+	defer c.Close()
+	other := New(GetConn(p.Get), Namespace(ns), OnError(func(context.Context, error) {})).(*client)
+	defer other.Close()
+	waitSubscribers(t, p, c.deleteChannel(), 2)
+	var value string
+	if err := c.GetObject(context.Background(), "k", &value, 0, func() (any, error) { return "old", nil }); err != nil {
+		t.Fatal(err)
+	}
+	waitFill(c, "k")
+	block.Store(true)
+	conn := p.Get()
+	_, err := conn.Do("CLIENT", "KILL", "TYPE", "PUBSUB")
+	conn.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	if err := other.Delete(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.GetObject(context.Background(), "k", &value, 0, func() (any, error) { return "new", nil }); err != nil {
+		t.Fatal(err)
+	}
+	waitFill(other, "k")
+	close(release)
+	waitSubscribers(t, p, c.deleteChannel(), 2)
+	deadline := time.Now().Add(5 * time.Second)
+	for c.mem.get(c.namespacedKey("k")) != nil && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	var calls atomic.Int32
+	if err := c.GetObject(context.Background(), "k", &value, 0, func() (any, error) { calls.Add(1); return "unexpected", nil }); err != nil || value != "new" || calls.Load() != 0 {
+		t.Fatalf("value=%q calls=%d err=%v", value, calls.Load(), err)
+	}
+}

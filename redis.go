@@ -32,6 +32,11 @@ const redisFillScript = `
 if redis.call('GET', KEYS[2]) ~= ARGV[1] then
     return 0
 end
+local now = redis.call('TIME')
+local millis = now[1] * 1000 + math.floor(now[2] / 1000)
+if millis >= tonumber(ARGV[4]) then
+    return 0
+end
 redis.call('DEL', KEYS[2])
 if tonumber(ARGV[3]) > 0 then
     redis.call('SET', KEYS[1], ARGV[2], 'PXAT', ARGV[3])
@@ -117,7 +122,7 @@ func (c *client) readRedis(key string, target reflect.Type) (result *entry, err 
 	}
 	e, decodeErr := decodeEntry(body, ttl, start, target)
 	if decodeErr != nil {
-		return nil, classifyDecodeError(body, decodeErr)
+		return nil, decodeErr
 	}
 	if e.fresh(time.Now()) {
 		kind = MetricTypeGetRedisHit
@@ -161,13 +166,16 @@ func (c *client) claim(key string, target reflect.Type) (string, *entry, error) 
 	}
 	e, err := decodeEntry(body, ttl, start, target)
 	if err != nil {
-		return marker, nil, classifyDecodeError(body, err)
+		return marker, nil, err
 	}
 	return marker, e, nil
 }
 
-func (c *client) fillRedis(key, marker string, body []byte, deadline time.Time) (accepted bool, err error) {
-	defer c.metric.Observe()(key, MetricTypeSetRedis, &err)
+func (c *client) fillRedis(key, marker string, body []byte, freshUntil, deadline time.Time) (accepted bool, err error) {
+	observe := c.metric.Observe()
+	if !time.Now().Before(freshUntil) {
+		return false, nil
+	}
 	millis := int64(0)
 	if !deadline.IsZero() {
 		millis = deadline.UnixMilli()
@@ -175,11 +183,14 @@ func (c *client) fillRedis(key, marker string, body []byte, deadline time.Time) 
 			return false, nil
 		}
 	}
-	reply, err := c.redisDo(context.Background(), "EVAL", redisFillScript, 2, key, markerKey(key), marker, body, millis)
+	reply, err := c.redisDo(context.Background(), "EVAL", redisFillScript, 2, key, markerKey(key), marker, body, millis, freshUntil.UnixMilli())
 	if err != nil {
 		return false, err
 	}
 	v, err := redis.Int(reply, nil)
+	if err == nil && v == 1 {
+		observe(key, MetricTypeSetRedis, nil)
+	}
 	return v == 1, err
 }
 
@@ -204,6 +215,9 @@ func (c *client) Delete(ctx context.Context, key string) (err error) {
 		return err
 	}
 	_, err = c.redisDo(ctx, "PUBLISH", c.deleteChannel(), name)
+	if err != nil && c.options.OnError != nil {
+		c.options.OnError(ctx, err)
+	}
 	return err
 }
 

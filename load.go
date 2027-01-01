@@ -26,11 +26,22 @@ type load struct {
 }
 
 func (w *load) publish(value *entry, err error) { w.result = value; w.err = err; close(w.ready) }
-func (c *client) startLoad(key string, target reflect.Type, ttl time.Duration, loader func() (any, error)) *load {
+func (c *client) startLoad(key string, target reflect.Type, ttl time.Duration, loader func() (any, error), allowStale bool) *load {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if existing := c.loads[key]; existing != nil {
-		return existing
+		select {
+		case <-existing.ready:
+			now := time.Now()
+			reusable := existing.err == nil && existing.result != nil && existing.result.usable(now) && (allowStale || existing.result.fresh(now))
+			if reusable {
+				return existing
+			}
+			// A completed result is no longer valid for this caller. Its fill may
+			// still be running, so detach it without disturbing its waiters.
+		default:
+			return existing
+		}
 	}
 	work := &load{staleReady: make(chan struct{}), ready: make(chan struct{}), done: make(chan struct{})}
 	if c.metric.onMetric != nil {
@@ -56,17 +67,12 @@ func (c *client) install(key string, w *load, e *entry) {
 	c.mu.Lock()
 	installed := !c.closed && c.loads[key] == w
 	if installed {
-		c.mem.set(key, e)
+		installed = c.mem.set(key, e)
 	}
 	c.mu.Unlock()
 	if installed {
 		observe(key, MetricTypeSetMem, nil)
 	}
-}
-
-type fillPlan struct {
-	marker string
-	shared bool
 }
 
 func (c *client) runLoad(key string, target reflect.Type, ttl time.Duration, loader func() (any, error), work *load) {
@@ -88,7 +94,7 @@ func (c *client) runLoad(key string, target reflect.Type, ttl time.Duration, loa
 		close(work.done)
 		work.observeAsync(c, key)
 	}()
-	existing, plan := c.prepareLoad(key, target, work)
+	existing, marker := c.prepareLoad(key, target, work)
 	select {
 	case <-c.done:
 		work.publish(nil, errClosed)
@@ -99,12 +105,6 @@ func (c *client) runLoad(key string, target reflect.Type, ttl time.Duration, loa
 		c.install(key, work, existing)
 		work.publish(existing, nil)
 		return
-	}
-	select {
-	case <-c.done:
-		work.publish(nil, errClosed)
-		return
-	default:
 	}
 	value, body, err := c.loadEntry(key, target, ttl, loader)
 	if err != nil {
@@ -117,27 +117,27 @@ func (c *client) runLoad(key string, target reflect.Type, ttl time.Duration, loa
 		return
 	default:
 	}
-	c.completeFill(key, work, value, body, ttl, plan)
+	c.completeFill(key, work, value, body, ttl, marker)
 }
 
-func (c *client) prepareLoad(key string, target reflect.Type, work *load) (*entry, fillPlan) {
+func (c *client) prepareLoad(key string, target reflect.Type, work *load) (*entry, string) {
 	value, err := c.readRedis(key, target)
 	if err != nil {
 		c.report("read Redis", err)
 	} else if value != nil && value.usable(time.Now()) {
 		if value.fresh(time.Now()) {
-			return value, fillPlan{}
+			return value, ""
 		}
 		work.stale = value
 		close(work.staleReady)
 	}
 	var decodeErr entryDecodeError
 	if err != nil && !(errors.As(err, &decodeErr) && decodeErr.corrupt) {
-		return nil, fillPlan{}
+		return nil, ""
 	}
 	select {
 	case <-c.done:
-		return nil, fillPlan{}
+		return nil, ""
 	default:
 	}
 	marker, value, err := c.claim(key, target)
@@ -145,13 +145,13 @@ func (c *client) prepareLoad(key string, target reflect.Type, work *load) (*entr
 		var corrupt entryDecodeError
 		if !errors.As(err, &corrupt) || !corrupt.corrupt {
 			c.report("claim Redis fill", err)
-			return nil, fillPlan{}
+			return nil, ""
 		}
 	}
 	if value != nil && value.usable(time.Now()) && value.fresh(time.Now()) {
-		return value, fillPlan{}
+		return value, ""
 	}
-	return nil, fillPlan{marker: marker, shared: true}
+	return nil, marker
 }
 
 func (c *client) loadEntry(key string, target reflect.Type, ttl time.Duration, loader func() (any, error)) (*entry, []byte, error) {
@@ -167,7 +167,7 @@ func (c *client) loadEntry(key string, target reflect.Type, ttl time.Duration, l
 	}
 	now := time.Now()
 	item := newItem(wireValue(value), ttl)
-	body, err := marshalItem(item, nilValue(value) && protoNullTarget(target))
+	body, err := marshalItem(item, target)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -189,8 +189,8 @@ func (c *client) loadEntry(key string, target reflect.Type, ttl time.Duration, l
 	return result, body, nil
 }
 
-func (c *client) completeFill(key string, work *load, value *entry, body []byte, ttl time.Duration, plan fillPlan) {
-	if !plan.shared {
+func (c *client) completeFill(key string, work *load, value *entry, body []byte, ttl time.Duration, marker string) {
+	if marker == "" {
 		c.install(key, work, value)
 		return
 	}
@@ -198,7 +198,7 @@ func (c *client) completeFill(key string, work *load, value *entry, body []byte,
 	if ttl > 0 {
 		deadline = value.serveUntil
 	}
-	accepted, err := c.fillRedis(key, plan.marker, body, deadline)
+	accepted, err := c.fillRedis(key, marker, body, value.freshUntil, deadline)
 	if err != nil {
 		c.report("write Redis", err)
 		c.install(key, work, value)

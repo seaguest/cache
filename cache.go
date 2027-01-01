@@ -144,15 +144,15 @@ func copyValue(src any, dst any) (err error) {
 	tmp := reflect.New(t)
 	if src != nil {
 		if pm, ok := src.(proto.Message); ok && !reflect.ValueOf(pm).IsNil() {
+			if target, ok := dst.(proto.Message); ok && reflect.TypeOf(pm) == reflect.TypeOf(target) {
+				proto.Reset(target)
+				proto.Merge(target, pm)
+				return nil
+			}
 			copied := reflect.ValueOf(proto.Clone(pm))
 			if copied.Type().AssignableTo(t) {
 				tmp.Elem().Set(copied)
 			} else if copied.Kind() == reflect.Ptr && copied.Elem().Type().AssignableTo(t) {
-				if target, ok := dst.(proto.Message); ok {
-					proto.Reset(target)
-					proto.Merge(target, copied.Interface().(proto.Message))
-					return nil
-				}
 				tmp.Elem().Set(copied.Elem())
 			} else {
 				return fmt.Errorf("cache: cannot assign %v to %v", copied.Type(), t)
@@ -228,7 +228,7 @@ func (c *client) GetObject(ctx context.Context, key string, dst any, ttl time.Du
 		c.logger.Debug("cache lookup", "result", "local_miss_or_stale")
 	}
 	if current != nil && current.usable(now) && policy == GetPolicyReturnExpired {
-		work := c.startLoad(namespaced, target, ttl, loader)
+		work := c.startLoad(namespaced, target, ttl, loader, true)
 		select {
 		case <-work.ready:
 			if work.err == nil {
@@ -242,7 +242,7 @@ func (c *client) GetObject(ctx context.Context, key string, dst any, ttl time.Du
 		}
 		return c.waitLoad(ctx, namespaced, work, dst, true)
 	}
-	work := c.startLoad(namespaced, target, ttl, loader)
+	work := c.startLoad(namespaced, target, ttl, loader, policy == GetPolicyReturnExpired)
 	return c.waitLoad(ctx, namespaced, work, dst, policy == GetPolicyReturnExpired)
 }
 

@@ -3,11 +3,10 @@ package cache
 import (
 	"encoding/json"
 	"errors"
-
-	"github.com/gomodule/redigo/redis"
 	"reflect"
 	"time"
 
+	"github.com/gomodule/redigo/redis"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -37,22 +36,22 @@ func (it *Item) Expired() bool {
 }
 
 // MarshalJSON encodes Object using JSON or ProtoJSON.
-func (i *Item) MarshalJSON() ([]byte, error) { return marshalItem(i, false) }
+func (i *Item) MarshalJSON() ([]byte, error) { return marshalItem(i, nil) }
 
-func marshalItem(i *Item, valueNil bool) ([]byte, error) {
+func marshalItem(i *Item, target reflect.Type) ([]byte, error) {
 	type Alias Item
 	obj := struct {
 		Object   json.RawMessage `json:"object"`
 		NilValue bool            `json:"value_nil,omitempty"`
 		*Alias
 	}{
-		Alias:    (*Alias)(i),
-		NilValue: valueNil,
+		Alias: (*Alias)(i),
 	}
 
 	var err error
 	isNil := nilValue(i.Object)
 	if isNil {
+		obj.NilValue = target != nil && protoNullTarget(target)
 		obj.Object = json.RawMessage("null")
 	} else if pm, ok := i.Object.(proto.Message); ok {
 		obj.Object, err = protojson.Marshal(pm)
@@ -133,10 +132,10 @@ func decodeEntry(body []byte, pttl int64, start time.Time, target reflect.Type) 
 		NilValue bool            `json:"value_nil"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, err
+		return nil, entryDecodeError{err: err, corrupt: true}
 	}
 	if raw.Object == nil {
-		return nil, errors.New("cache: missing object")
+		return nil, entryDecodeError{err: errors.New("cache: missing object"), corrupt: true}
 	}
 	dst := reflect.New(target)
 	if string(raw.Object) == "null" && raw.NilValue {
@@ -193,11 +192,3 @@ type entryDecodeError struct {
 
 func (e entryDecodeError) Error() string { return e.err.Error() }
 func (e entryDecodeError) Unwrap() error { return e.err }
-
-func classifyDecodeError(body []byte, err error) entryDecodeError {
-	var envelope struct {
-		Object json.RawMessage `json:"object"`
-	}
-	structural := json.Unmarshal(body, &envelope) != nil || envelope.Object == nil
-	return entryDecodeError{err: err, corrupt: structural}
-}

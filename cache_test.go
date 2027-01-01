@@ -104,8 +104,12 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...interface{}
 			if v == nil || string(v.([]byte)) != args[4].(string) {
 				return int64(0), nil
 			}
-			delete(s.data, mk)
 			ttl := args[6].(int64)
+			freshUntil := args[7].(int64)
+			if !time.Now().Before(time.UnixMilli(freshUntil)) {
+				return int64(0), nil
+			}
+			delete(s.data, mk)
 			item := fakeValue{data: append([]byte(nil), args[5].([]byte)...)}
 			if ttl > 0 {
 				item.expires = time.UnixMilli(ttl)
@@ -307,19 +311,18 @@ func TestStaleWaiterRespectsDeadlineAndErrorPrecedence(t *testing.T) {
 	close(w.staleReady)
 	close(w.ready)
 	close(w.done)
-	c.loads[key] = w
 	var got string
-	if err := c.GetObject(context.Background(), "key", &got, time.Minute, func() (any, error) { t.Fatal("unexpected load"); return nil, nil }); err != nil || got != "old" {
+	if err := c.waitLoad(context.Background(), key, w, &got, true); err != nil || got != "old" {
 		t.Fatalf("usable stale = %q, %v", got, err)
 	}
 	w.stale = &entry{value: "old", serveUntil: time.Now().Add(-time.Second)}
-	if err := c.GetObject(context.Background(), "key", &got, time.Minute, func() (any, error) { t.Fatal("unexpected load"); return nil, nil }); err == nil || err.Error() != "source down" {
+	if err := c.waitLoad(context.Background(), key, w, &got, true); err == nil || err.Error() != "source down" {
 		t.Fatalf("expired stale error %v", err)
 	}
 	w.err = nil
 	w.result = &entry{value: "new"}
 	w.stale = &entry{value: "old", serveUntil: time.Now().Add(time.Minute)}
-	if err := c.GetObject(context.Background(), "key", &got, time.Minute, func() (any, error) { t.Fatal("unexpected load"); return nil, nil }); err != nil || got != "new" {
+	if err := c.waitLoad(context.Background(), key, w, &got, true); err != nil || got != "new" {
 		t.Fatalf("fresh result = %q, %v", got, err)
 	}
 }
@@ -353,7 +356,7 @@ func TestFillDeadlineIncludesConnectionWait(t *testing.T) {
 	deadline := time.Now().Add(50 * time.Millisecond)
 	result := make(chan error, 1)
 	go func() {
-		_, err := c.fillRedis(key, "id", []byte(`{"object":"old","expire_at":1}`), deadline)
+		_, err := c.fillRedis(key, "id", []byte(`{"object":"old","expire_at":1}`), deadline, deadline)
 		result <- err
 	}()
 	<-entered
@@ -363,13 +366,11 @@ func TestFillDeadlineIncludesConnectionWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.mu.Lock()
-	stored := s.data[key]
+	_, stored := s.data[key]
+	_, marker := s.data[markerKey(key)]
 	s.mu.Unlock()
-	if !stored.expires.Equal(deadline.Truncate(time.Millisecond)) {
-		t.Fatalf("deadline=%v stored=%v", deadline, stored.expires)
-	}
-	if time.Now().Before(stored.expires) {
-		t.Fatal("late fill extended deadline")
+	if stored || !marker {
+		t.Fatalf("expired fill stored=%v marker retained=%v", stored, marker)
 	}
 }
 func TestDeleteCanceledOrClosedDoesNotAcquire(t *testing.T) {
@@ -532,6 +533,7 @@ func TestInvalidRecordAndTypeMismatch(t *testing.T) {
 		replace bool
 	}{
 		{"malformed", []byte("not-json"), true},
+		{"malformed-expiry", []byte(`{"object":42,"expire_at":"broken"}`), true},
 		{"incompatible", []byte(fmt.Sprintf(`{"object":{"Name":"other"},"size":0,"expire_at":%d}`, time.Now().Add(time.Minute).UnixMilli())), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -919,8 +921,19 @@ func TestDeleteFailurePreservesResultBoundary(t *testing.T) {
 			c.mem.set(key, &entry{value: "old", size: 3})
 			s.fail = !publishFailure
 			s.failPublish = publishFailure
-			if err := c.Delete(context.Background(), "k"); err == nil {
+			ctx := context.WithValue(context.Background(), struct{}{}, "request")
+			var reports int
+			c.options.OnError = func(got context.Context, err error) {
+				if got != ctx || err == nil {
+					t.Errorf("wrong callback: %v %v", got, err)
+				}
+				reports++
+			}
+			if err := c.Delete(ctx, "k"); err == nil {
 				t.Fatal("expected error")
+			}
+			if (reports == 1) != publishFailure {
+				t.Fatalf("reports=%d", reports)
 			}
 			if c.mem.get(key) != nil {
 				t.Fatal("local value remained")
@@ -1058,5 +1071,120 @@ func TestFillMarkerLongLoadAndExpiry(t *testing.T) {
 				t.Fatalf("expired=%v shared=%v local=%v", expired, stored, local)
 			}
 		})
+	}
+}
+
+func TestLocalLRUCapacityAndReload(t *testing.T) {
+	c, _ := newTestClient()
+	defer c.Close()
+	now := time.Now().Add(time.Hour)
+	put := func(k string) {
+		c.mem.set(c.namespacedKey(k), &entry{value: k, size: localBudget/2 - 100, freshUntil: now, serveUntil: now})
+	}
+	put("a")
+	put("b")
+	if c.mem.get(c.namespacedKey("a")) == nil {
+		t.Fatal("a absent")
+	}
+	put("c")
+	if c.mem.get(c.namespacedKey("b")) != nil || c.mem.get(c.namespacedKey("a")) == nil || c.mem.get(c.namespacedKey("c")) == nil {
+		t.Fatal("wrong eviction")
+	}
+	var count atomic.Int32
+	var got string
+	if err := c.GetObject(context.Background(), "b", &got, time.Minute, func() (any, error) { count.Add(1); return "reloaded", nil }); err != nil || got != "reloaded" || count.Load() != 1 {
+		t.Fatalf("got=%q loads=%d err=%v", got, count.Load(), err)
+	}
+	waitFill(c, "b")
+	if err := c.GetObject(context.Background(), "b", &got, time.Minute, func() (any, error) { count.Add(1); return "unexpected", nil }); err != nil || count.Load() != 1 {
+		t.Fatalf("second loads=%d err=%v", count.Load(), err)
+	}
+}
+
+func TestFirstWaiterCancellationKeepsSharedLoad(t *testing.T) {
+	c, _ := newTestClient()
+	defer c.Close()
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	load := func() (any, error) { calls.Add(1); close(started); <-release; return "value", nil }
+	ctx, cancel := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() { var dst string; first <- c.GetObject(ctx, "key", &dst, time.Minute, load) }()
+	<-started
+	waitCtx := &signalingContext{Context: context.Background(), entered: make(chan struct{})}
+	second := make(chan error, 1)
+	var dst string
+	go func() { second <- c.GetObject(waitCtx, "key", &dst, time.Minute, load) }()
+	<-waitCtx.entered
+	cancel()
+	if err := <-first; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-second; err != nil || dst != "value" || calls.Load() != 1 {
+		t.Fatalf("value=%q calls=%d err=%v", dst, calls.Load(), err)
+	}
+}
+
+func TestCompletedFailedLoadIsNotReused(t *testing.T) {
+	c, _ := newTestClient()
+	defer c.Close()
+	old := &load{ready: make(chan struct{}), staleReady: make(chan struct{}), done: make(chan struct{})}
+	old.publish(nil, errors.New("previous failure"))
+	c.mu.Lock()
+	c.loads[c.namespacedKey("k")] = old
+	c.mu.Unlock()
+	var got string
+	var calls atomic.Int32
+	err := c.GetObject(context.Background(), "k", &got, time.Minute, func() (any, error) { calls.Add(1); return "recovered", nil })
+	if err != nil || got != "recovered" || calls.Load() != 1 {
+		t.Fatalf("value=%q calls=%d err=%v", got, calls.Load(), err)
+	}
+	waitFill(c, "k")
+}
+
+func TestMetricsReflectActualCacheOperations(t *testing.T) {
+	c, s := newTestClient()
+	defer c.Close()
+	var mu sync.Mutex
+	counts := map[string]int{}
+	c.metric.onMetric = func(key, object, metric string, _ int, _ time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		if key != "kind#key" || object != "kind" {
+			t.Errorf("key=%q object=%q", key, object)
+		}
+		counts[metric]++
+	}
+	var dst string
+	loader := func() (any, error) { return "value", nil }
+	if err := c.GetObject(context.Background(), "kind#key", &dst, time.Minute, loader); err != nil {
+		t.Fatal(err)
+	}
+	waitFill(c, "kind#key")
+	if err := c.GetObject(context.Background(), "kind#key", &dst, time.Minute, loader); err != nil {
+		t.Fatal(err)
+	}
+	key := c.namespacedKey("kind#key")
+	w := &load{}
+	c.mu.Lock()
+	c.loads[key] = w
+	c.mu.Unlock()
+	c.install(key, w, &entry{value: "large", size: localBudget + 1})
+	c.mu.Lock()
+	delete(c.loads, key)
+	c.mu.Unlock()
+	s.mu.Lock()
+	s.data[markerKey(key)] = fakeValue{data: []byte("other")}
+	s.mu.Unlock()
+	if accepted, err := c.fillRedis(key, "ours", []byte("x"), time.Now().Add(time.Minute), time.Now().Add(time.Minute)); err != nil || accepted {
+		t.Fatalf("accepted=%v err=%v", accepted, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for metric, want := range map[string]int{MetricTypeGetMemMiss: 1, MetricTypeGetRedisMiss: 1, MetricTypeLoad: 1, MetricTypeSetMem: 1, MetricTypeSetRedis: 1, MetricTypeGetMemHit: 1} {
+		if counts[metric] != want {
+			t.Errorf("%s=%d want=%d", metric, counts[metric], want)
+		}
 	}
 }

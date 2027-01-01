@@ -43,7 +43,7 @@ func (l *local) get(key string) *entry {
 	return el.Value.(*localItem).value
 }
 
-func (l *local) set(key string, e *entry) {
+func (l *local) set(key string, e *entry) bool {
 	cost := len(key) + e.size
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -51,7 +51,7 @@ func (l *local) set(key string, e *entry) {
 		l.remove(old)
 	}
 	if cost > localBudget {
-		return
+		return false
 	}
 	el := l.order.PushFront(&localItem{key: key, value: e, cost: cost})
 	l.entries[key] = el
@@ -59,6 +59,7 @@ func (l *local) set(key string, e *entry) {
 	for l.used > localBudget {
 		l.remove(l.order.Back())
 	}
+	return true
 }
 
 func (l *local) remove(el *list.Element) {
