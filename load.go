@@ -1,0 +1,322 @@
+package cache
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/seaguest/deepcopy"
+	"google.golang.org/protobuf/proto"
+)
+
+type load struct {
+	asyncOnce   sync.Once
+	async       atomic.Bool
+	asyncMetric func(string, interface{}, *error)
+	staleReady  chan struct{}
+	ready       chan struct{}
+	done        chan struct{}
+	stale       *entry
+	result      *entry
+	err         error
+}
+
+func (w *load) publish(value *entry, err error) { w.result = value; w.err = err; close(w.ready) }
+func (c *client) startLoad(key string, target reflect.Type, ttl time.Duration, loader func() (any, error)) *load {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if existing := c.loads[key]; existing != nil {
+		return existing
+	}
+	work := &load{staleReady: make(chan struct{}), ready: make(chan struct{}), done: make(chan struct{})}
+	if c.metric.onMetric != nil {
+		work.asyncMetric = c.metric.Observe()
+	}
+	if c.closed {
+		work.publish(nil, errClosed)
+		close(work.done)
+		return work
+	}
+	if e := c.mem.get(key); e != nil && e.usable(time.Now()) && e.fresh(time.Now()) {
+		work.publish(e, nil)
+		close(work.done)
+		return work
+	}
+	c.loads[key] = work
+	go c.runLoad(key, target, ttl, loader, work)
+	return work
+}
+
+func (c *client) install(key string, w *load, e *entry) {
+	observe := c.metric.Observe()
+	c.mu.Lock()
+	installed := !c.closed && c.loads[key] == w
+	if installed {
+		c.mem.set(key, e)
+	}
+	c.mu.Unlock()
+	if installed {
+		observe(key, MetricTypeSetMem, nil)
+	}
+}
+
+type fillPlan struct {
+	marker string
+	shared bool
+}
+
+func (c *client) runLoad(key string, target reflect.Type, ttl time.Duration, loader func() (any, error), work *load) {
+	defer func() {
+		if r := recover(); r != nil {
+			err := fmt.Errorf("cache: load panic: %v", r)
+			select {
+			case <-work.ready:
+				c.report("fill", err)
+			default:
+				work.publish(nil, err)
+			}
+		}
+		c.mu.Lock()
+		if c.loads[key] == work {
+			delete(c.loads, key)
+		}
+		c.mu.Unlock()
+		close(work.done)
+		work.observeAsync(c, key)
+	}()
+	existing, plan := c.prepareLoad(key, target, work)
+	select {
+	case <-c.done:
+		work.publish(nil, errClosed)
+		return
+	default:
+	}
+	if existing != nil {
+		c.install(key, work, existing)
+		work.publish(existing, nil)
+		return
+	}
+	select {
+	case <-c.done:
+		work.publish(nil, errClosed)
+		return
+	default:
+	}
+	value, body, err := c.loadEntry(key, target, ttl, loader)
+	if err != nil {
+		work.publish(nil, err)
+		return
+	}
+	work.publish(value, nil)
+	select {
+	case <-c.done:
+		return
+	default:
+	}
+	c.completeFill(key, work, value, body, ttl, plan)
+}
+
+func (c *client) prepareLoad(key string, target reflect.Type, work *load) (*entry, fillPlan) {
+	value, err := c.readRedis(key, target)
+	if err != nil {
+		c.report("read Redis", err)
+	} else if value != nil && value.usable(time.Now()) {
+		if value.fresh(time.Now()) {
+			return value, fillPlan{}
+		}
+		work.stale = value
+		close(work.staleReady)
+	}
+	var decodeErr entryDecodeError
+	if err != nil && !(errors.As(err, &decodeErr) && decodeErr.corrupt) {
+		return nil, fillPlan{}
+	}
+	select {
+	case <-c.done:
+		return nil, fillPlan{}
+	default:
+	}
+	marker, value, err := c.claim(key, target)
+	if err != nil {
+		var corrupt entryDecodeError
+		if !errors.As(err, &corrupt) || !corrupt.corrupt {
+			c.report("claim Redis fill", err)
+			return nil, fillPlan{}
+		}
+	}
+	if value != nil && value.usable(time.Now()) && value.fresh(time.Now()) {
+		return value, fillPlan{}
+	}
+	return nil, fillPlan{marker: marker, shared: true}
+}
+
+func (c *client) loadEntry(key string, target reflect.Type, ttl time.Duration, loader func() (any, error)) (*entry, []byte, error) {
+	observe := c.metric.Observe()
+	value, err := callLoader(loader)
+	observe(key, MetricTypeLoad, &err)
+	if err != nil {
+		c.report("load source", err)
+		return nil, nil, err
+	}
+	if err = validateValue(value, target); err != nil {
+		return nil, nil, err
+	}
+	now := time.Now()
+	item := newItem(wireValue(value), ttl)
+	body, err := marshalItem(item, nilValue(value) && protoNullTarget(target))
+	if err != nil {
+		return nil, nil, err
+	}
+	snapshot, err := snapshotValue(value)
+	if err != nil {
+		return nil, nil, err
+	}
+	result := &entry{value: snapshot, size: len(body)}
+	if ttl > 0 {
+		result.freshUntil = time.UnixMilli(item.ExpireAt)
+		result.serveUntil = now.Add(ttl * time.Duration(c.options.RedisTTLFactor))
+		if result.freshUntil.After(result.serveUntil) {
+			result.freshUntil = result.serveUntil
+		}
+	} else {
+		result.freshUntil = now.Add(time.Minute)
+		result.serveUntil = result.freshUntil
+	}
+	return result, body, nil
+}
+
+func (c *client) completeFill(key string, work *load, value *entry, body []byte, ttl time.Duration, plan fillPlan) {
+	if !plan.shared {
+		c.install(key, work, value)
+		return
+	}
+	var deadline time.Time
+	if ttl > 0 {
+		deadline = value.serveUntil
+	}
+	accepted, err := c.fillRedis(key, plan.marker, body, deadline)
+	if err != nil {
+		c.report("write Redis", err)
+		c.install(key, work, value)
+		return
+	}
+	if accepted && value.usable(time.Now()) {
+		c.install(key, work, value)
+	}
+}
+
+func snapshotValue(value any) (snapshot any, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("cache: snapshot: %v", v)
+		}
+	}()
+	if value == nil {
+		return nil, nil
+	}
+	v := reflect.ValueOf(value)
+	if m, ok := value.(proto.Message); ok && v.Kind() == reflect.Ptr && !v.IsNil() {
+		return proto.Clone(m), nil
+	}
+	if v.Kind() == reflect.Struct {
+		ptr := reflect.New(v.Type())
+		if m, ok := ptr.Interface().(proto.Message); ok {
+			ptr.Elem().Set(v)
+			return proto.Clone(m), nil
+		}
+	}
+	return deepcopy.Copy(value), nil
+}
+
+func validateValue(src any, target reflect.Type) error {
+	if src == nil {
+		return nil
+	}
+	value := reflect.ValueOf(src)
+	if value.Type().AssignableTo(target) {
+		return nil
+	}
+	if value.Kind() == reflect.Ptr && target.Kind() != reflect.Ptr {
+		if value.IsNil() {
+			return nil
+		}
+		value = value.Elem()
+	} else if value.Kind() != reflect.Ptr && target.Kind() == reflect.Ptr {
+		if reflect.PointerTo(value.Type()).AssignableTo(target) {
+			return nil
+		}
+	}
+	if value.Type().AssignableTo(target) {
+		return nil
+	}
+	return fmt.Errorf("cache: cannot assign %v to %v", value.Type(), target)
+}
+
+func (c *client) waitLoad(ctx context.Context, key string, work *load, dst any, allowStale bool) error {
+	if allowStale {
+		select {
+		case <-work.staleReady:
+		case <-work.ready:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.done:
+			return errClosed
+		}
+		// A completed fresh value wins; a still-usable stale value wins over a load error.
+		select {
+		case <-work.ready:
+			if work.err == nil {
+				return copyValue(work.result.value, dst)
+			}
+			if work.stale != nil && work.stale.usable(time.Now()) {
+				work.markAsync(c, key)
+				return copyValue(work.stale.value, dst)
+			}
+			return work.err
+		default:
+			if work.stale != nil && work.stale.usable(time.Now()) {
+				work.markAsync(c, key)
+				return copyValue(work.stale.value, dst)
+			}
+		}
+	}
+	select {
+	case <-work.ready:
+		if work.err != nil {
+			return work.err
+		}
+		return copyValue(work.result.value, dst)
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return errClosed
+	}
+}
+
+func (w *load) markAsync(c *client, key string) {
+	if w.asyncMetric == nil {
+		return
+	}
+	w.async.Store(true)
+	select {
+	case <-w.done:
+		w.observeAsync(c, key)
+	default:
+	}
+}
+
+func (w *load) observeAsync(c *client, key string) {
+	if !w.async.Load() || w.asyncMetric == nil {
+		return
+	}
+	select {
+	case <-c.done:
+		return
+	default:
+	}
+	w.asyncOnce.Do(func() { w.asyncMetric(key, MetricTypeAsyncLoad, nil) })
+}

@@ -1,181 +1,85 @@
 # cache
 
-`cache` is a typed, read-through, two-level cache for Go method results.
-
-One process creates one `Client`. Each cached method supplies a logical key,
-TTL, and loader. The client owns L1, Redis or another `Store`, request
-coalescing, invalidation generations, negative caching, and observability.
+A Go read-through cache with bounded process-local storage and a shared Redis tier. Each `GetObject` call supplies its loader; one client can cache different types. The public interface and existing options remain compatible with v1.
 
 ```go
-store, err := cache.NewRedisStore(redisPool.Get)
-if err != nil {
-	return err
-}
-
-client, err := cache.New(cache.Config{
-	Namespace: "myapp",
-	Store:     store,
-})
-if err != nil {
-	return err
-}
-defer client.Close()
+// pool is an application-owned Redis connection pool.
+c := cache.New(cache.GetConn(pool.Get))
+defer cache.Close(c)
 ```
 
-The built-in Redis adapter targets a standalone Redis or Sentinel-managed
-primary through a redigo pool. Redis Cluster deployments should provide a
-cluster-aware `Store` that groups multi-key operations by slot.
-
-## Get
-
 ```go
-func (s *UserService) Profile(ctx context.Context, userID int64) (*Profile, error) {
-	key := cache.MakeKey("UserService.Profile", userID)
-	userTag := cache.MakeTag("user", userID)
-
-	return cache.Get(ctx, s.cache, key, 5*time.Minute,
-		func(ctx context.Context) (*Profile, error) {
-			profile, err := s.repo.Profile(ctx, userID)
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil, cache.ErrNotFound
-			}
-			return profile, err
-		},
-		cache.WithTags(userTag),
-	)
-}
-```
-
-`Get` checks L1, then L2, then calls the loader. Successful and not-found
-results are written back automatically. Concurrent callers for the same
-effective key share one loader execution; each waiter can still cancel its own
-request independently.
-
-The main call has five required values:
-
-```go
-value, err := cache.Get(ctx, client, key, ttl, loader)
-```
-
-Optional behavior stays out of the normal path:
-
-```go
-cache.WithTags(tags...)
-cache.WithNegativeTTL(20 * time.Second)
-cache.WithStaleWhileRevalidate(time.Minute)
-cache.WithStaleIfError(time.Minute)
-cache.WithSchema("v2")
-cache.WithConsistency(cache.Strict)
-cache.WithForceRefresh()
-cache.WithoutStore()
-```
-
-## Invalidation
-
-Invalidate exact results when their complete logical key is known:
-
-```go
-err := client.Invalidate(ctx, cache.MakeKey("UserService.Profile", userID))
-```
-
-Tags express dependencies. A write can invalidate every cached result that
-declared the same tag without tracking physical Redis keys:
-
-```go
-func (s *UserService) UpdateProfile(ctx context.Context, profile *Profile) error {
-	if err := s.repo.UpdateProfile(ctx, profile); err != nil {
-		return err
-	}
-	return s.cache.InvalidateTags(ctx, cache.MakeTag("user", profile.UserID))
-}
-```
-
-`Invalidate` changes one key generation. `InvalidateTags` changes dependency
-generations. `InvalidateAll` changes the namespace generation. Generations are
-durable and monotonic; Pub/Sub is only a latency optimization.
-
-Generation metadata intentionally does not expire because resetting a version
-can resurrect an older record. Capacity planning should account for the number
-of distinct keys and tags that are explicitly invalidated; prefer a bounded tag
-vocabulary for broad invalidation.
-
-## Batch loading
-
-Use `GetMany` only when the backend has a real batch operation:
-
-```go
-result, err := cache.GetMany(ctx, client, []cache.Item[int64]{
-	{ID: 1, Key: cache.MakeKey("UserService.Profile", 1), Tags: []cache.Tag{cache.MakeTag("user", 1)}},
-	{ID: 2, Key: cache.MakeKey("UserService.Profile", 2), Tags: []cache.Tag{cache.MakeTag("user", 2)}},
-}, 5*time.Minute, func(ctx context.Context, userIDs []int64) (map[int64]*Profile, error) {
-	return repo.Profiles(ctx, userIDs)
-})
-if err != nil {
-	return nil, err
-}
-```
-
-`BatchResult.Values` and `BatchResult.Errors` are indexed by business ID, not
-cache key. `BatchResult.Err()` joins per-ID errors in deterministic order.
-
-## Safety defaults
-
-- A non-empty namespace is required.
-- Cache infrastructure failures fail open by default; use `FailClosed` only
-  when cache availability is part of the business contract.
-- Stale responses are opt-in.
-- Not-found caching is opt-in through `Defaults.NegativeTTL` or the per-call
-  `WithNegativeTTL` option.
-- Logical TTLs are jittered downward by up to ten percent.
-- Value type, codec name, and optional schema are part of the physical key.
-- L1, route metadata, and local generation metadata are all bounded.
-- Encoded records are immutable, so callers cannot mutate cached objects.
-
-Use `WithSchema("v2")` when changing a type's wire-compatible meaning without
-changing its Go type. A codec's `Name` must also change when its wire format
-changes incompatibly.
-
-## Local cache
-
-The default L1 is a dependency-free, 64-shard bounded LRU with a 64 MiB budget.
-Override it when needed:
-
-```go
-cache.NewLocalCache(256 << 20)
-cache.NewNoopLocal()
-```
-
-Custom implementations can satisfy `LocalCache`. The byte slices returned by
-`Get` are immutable and must not be modified.
-
-## Observability
-
-Pass an `Observer` for metrics, tracing, or structured event recording. Event
-names and cache names are low cardinality; complete logical keys are never sent
-to the observer.
-
-```go
-stats := cache.NewStatsObserver()
-client, err := cache.New(cache.Config{
-	Namespace: "myapp",
-	Store:     store,
-	Observer:  stats,
+key := productKey(shopID, productID) // Include tenant, resource and schema version.
+var product Product
+err := c.GetObject(ctx, key, &product, 5*time.Minute, func() (any, error) {
+    loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+    defer cancel()
+    return products.Find(loadCtx, shopID, productID)
 })
 ```
 
-`MetricsObserver` adapts the event stream to a small `MetricRecorder` interface.
-This keeps Prometheus and OpenTelemetry dependencies out of the core module.
+The application defines `productKey` and `products.Find`. A key must identify one format, one result and interchangeable loaders. A loader can run after its initiating request returns; it must not capture a transaction or mutable object whose lifetime has ended. Loaders should be read-only and tolerate duplicate calls across processes. An incompatible value schema requires a new key version: old records may fail decoding or lose fields.
 
-## Rollout bypass
+After a committed source update, call `c.Delete(ctx, key)`. A delete error can mean Redis deletion succeeded but publishing failed; do not repeat the source transaction on that basis. `Disabled(true)` bypasses cache reads but `Delete` still invalidates shared data. `Close` stops cache-owned work without closing the application's pool. A user loader or connection callback that blocks indefinitely cannot be forcibly stopped.
 
-Disabled mode needs no store and always executes loaders:
+## Connection pool
 
 ```go
-client, err := cache.New(cache.Config{
-	Namespace: "myapp",
-	Disabled:  true,
-})
+pool := &redis.Pool{
+    MaxIdle: 8, MaxActive: 32, Wait: false,
+    Dial: func() (redis.Conn, error) {
+        return redis.Dial("tcp", "127.0.0.1:6379",
+            redis.DialConnectTimeout(time.Second),
+            redis.DialReadTimeout(time.Second),
+            redis.DialWriteTimeout(time.Second))
+    },
+}
+c := cache.New(cache.GetConn(pool.Get))
+defer cache.Close(c)
+// The application owns and closes pool, after closing the cache.
 ```
 
-See [DESIGN.md](DESIGN.md) for invariants, consistency behavior, and internal
-architecture.
+Reserve pool capacity for the subscription. `Wait: false` makes pool exhaustion visible to the cache. With `Wait: true`, `pool.Get` can block independently of a caller's context; a caller may stop waiting, but the shared operation cannot interrupt that callback.
+
+## Semantics
+
+Reads check L1, Redis and then the loader. Concurrent same-key reads within one client share a load. Each caller receives an independent value; a canceled waiter does not modify its destination later. Pass a non-nil pointer as destination. Source values must be assignable using v1's pointer/value rules and serializable as JSON or ProtoJSON. A successful `nil` result resets the destination to its zero value; non-nil empty collections remain empty. Corrupt Redis records are reported and reloaded. Errors from the loader are never cached.
+
+TTL must be zero or a non-negative whole number of seconds whose retention calculation does not overflow. An entry's TTL is fixed by the load that wrote it; changing TTL or read policy does not create another entry or extend an existing one. The default `GetPolicyReturnExpired` returns usable stale values while one refresh runs; `GetPolicy(GetPolicyReloadOnExpiry)` waits for fresh data. The Redis retention period is `RedisTTLFactor` times TTL (default 4); stale data is not returned after that retention deadline. Factor 1 disables the stale window. With zero TTL Redis does not expire the record, while L1 rechecks Redis after at most one minute.
+
+Redis errors are reported to `OnError`, or to the default logger if no callback is supplied. L1 remains usable within its own deadline during an outage; successful loads can populate L1 when Redis is unavailable. Pub/Sub is best effort, so a disconnected instance may serve stale data within the allowed window. On subscription confirmation the client clears L1 and detaches earlier loads. This cache is not suitable for authorization, quotas, or other decisions requiring immediate revocation.
+
+The cache needs a standalone Redis primary (or Sentinel-managed primary), Redis **6.2 or newer** for `SET PXAT`, and permission for `GET`, `PTTL`, `SET`, `DEL`, `EVAL`, `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE`, and `PING`. Redis Cluster is not supported. The application must not share a key between incompatible value formats.
+
+`Separator` defaults to `#` and affects metric grouping only. `OnMetric` keeps the v1 callback and metric names; keys passed to that callback are application-provided. Callbacks may run concurrently and should return promptly. `DebugLog(true)` enables debug events without logging complete keys or values.
+
+## Wire compatibility
+
+Data uses the v1 `namespace:key`, delete channel and `object`, `size`, `expire_at` fields. New records add an optional private `value_nil` field only when needed to distinguish a nil value from a ProtoJSON explicit null; v1 ignores unknown fields. Older `object:null` records cannot distinguish these cases; reads use the target's ProtoJSON semantics. A v1 reader ignores the new field and may interpret an ambiguous nil as an explicit ProtoJSON null. Rolling versions together cannot prevent old writers from refilling deleted data: drain old writers before relying on the new fill protection. Validate mixed-version migration with the application's own data before release.
+
+## Tests
+
+`go test -count=1 ./...` and `go vet ./...` run without Redis. Integration tests require `redis-server` in `PATH`. They start and stop an isolated instance with a private Unix socket, a temporary data directory, port 0 and persistence disabled. They never connect to an existing server.
+
+```sh
+go test -tags=integration -race -count=1 ./...
+```
+
+## Benchmark comparison
+
+`BenchmarkL1` covers 1 KiB and 10 KiB nested Go and Protobuf values. Run five samples on the same machine, Go version and concurrency, comparing medians of ns/op and B/op. The v1 fixture is `testdata/v1_benchmark_test.go`; place a copy alongside the v1.2.2 commit `e21588c21218b6b75987fc39de05b6b3a94c8844`, then run it with only that version's production files explicitly listed to avoid its broken legacy test entry:
+
+```sh
+go test -run '^$' -bench '^BenchmarkL1$' -benchmem -benchtime=200ms -count=5 \
+  cache.go mem_cache.go redis_cache.go item.go encoding.go option.go metrics.go v1_benchmark_test.go
+# In this repository:
+go test -run '^$' -bench '^BenchmarkL1$' -benchmem -benchtime=200ms -count=5 ./...
+```
+
+The integration benchmark includes an isolated Redis hit, an eight-caller cold burst using the in-memory test double, and immediate simulated Redis failure. It reports Redis operations and source loads alongside timing and allocations:
+
+```sh
+go test -tags=integration -run '^$' -bench '^Benchmark(L1|ColdBatch|Fault|Timeout|RedisHit)$' -benchmem -benchtime=200ms -count=5 ./...
+```
+
+The timeout benchmark uses a test double that waits for the configured Redis command deadline. These measurements do not establish production capacity. See [DESIGN.md](DESIGN.md) for failure and invalidation boundaries.

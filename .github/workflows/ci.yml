@@ -1,37 +1,27 @@
-name: CI
-
+name: Go
 on:
   push:
     branches: [master]
   pull_request:
-
 permissions:
   contents: read
-
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        go: ["1.22.x", "1.26.x"]
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        go: ['1.22.x', '1.26.x']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go }}
-          cache: true
-      - run: go test -count=1 ./...
-
-  quality:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.26.x"
-          cache: true
-      - name: Check formatting
-        run: test -z "$(gofmt -l .)"
+      - name: Format
+        run: test -z "$(gofmt -l $(git ls-files '*.go'))"
       - run: go vet ./...
+      - run: go test -count=1 ./...
       - run: go test -race -count=1 ./...
+      - name: Install Redis
+        run: sudo apt-get update -qq && sudo apt-get install -y redis-server
+      - name: Integration with disposable Redis
+        run: go test -tags=integration -race -count=1 ./...
