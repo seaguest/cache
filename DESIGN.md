@@ -1,11 +1,29 @@
 # Design
 
-A client maintains a bounded LRU of private snapshots, a map of per-key in-flight loads and a Redis invalidation subscription. Cache hits copy the snapshot into a fresh destination. Protobuf values use `proto.Clone`; a source value is copied before it is stored, and each waiter receives another independent copy. The L1 byte budget counts keys and encoded payload sizes, not the full Go heap overhead. Oversized entries bypass L1.
+## Local storage and shared work
 
-A load first checks Redis, then claims a temporary shared marker with `SET NX`, atomically rechecking the data and PTTL. Multiple instances may load against the same marker. A conditional script consumes the marker and writes at most one result. Delete atomically removes both data and marker, then publishes the existing channel message. A load detached by a local delete or subscription confirmation cannot install into L1; a load whose shared marker was removed cannot install into either tier. This requires participating writers to use the protocol, Redis to retain acknowledged writes, and the loader to read committed source data after claiming the marker. Mixed v1 writers do not provide that guarantee.
+Each client maintains a bounded LRU of private snapshots, per-key in-flight loads and a Redis invalidation subscription. A source value is copied before storage and each caller receives an independent copy. The L1 byte budget counts keys and encoded payload sizes. It does not measure the full Go heap overhead. Oversized entries bypass L1.
 
-The two deadlines describe freshness and the last time stale data may be served. Redis is read atomically with PTTL; the local deadline uses the request start to avoid extending it by a network delay. Writes use an absolute `PXAT` deadline so waiting for a connection cannot extend retention. Redis and application host clocks must be sufficiently synchronized. Redis failures bypass shared writes, report an error and allow a successful source value to populate L1. A confirmed rejected marker does not populate either tier.
+Each waiter can cancel independently. A default-policy waiter can receive a usable stale entry while strict waiters continue waiting for fresh data. A ready fresh result takes precedence and a usable stale result may mask a loader error. After returning, the cache does not access that caller's destination again. Shared work stays registered until its fill finishes. Closing detaches work and signals waiters, but cannot interrupt arbitrary user callbacks.
 
-Each waiter can cancel independently. A default-policy waiter can receive a still-usable stale entry while strict waiters continue waiting for fresh data. A ready fresh result takes precedence; a usable stale result may mask a loader error. Once a result is returned, the cache does not access that caller's destination again. Shared work remains registered until its fill finishes, even after the result is delivered. Closing detaches work, signals waiters and stops background tasks; arbitrary user callbacks cannot be interrupted.
+## Why fills use two scripts
 
-Pub/Sub messages are hints, not durable history. While disconnected, L1 remains available within its deadline. Every subscription confirmation clears L1 and revokes older local installation rights. Heartbeats keep idle subscriptions alive; receive failures cause reconnection. The receiving goroutine owns connection closure.
+Consider a data key that is empty in Redis.
+
+1. Client A claims a marker and reads an old value from the source. Its fill is delayed.
+2. Client B commits a source update and successfully deletes the cache key. The data key was already empty, so deleting the data key alone changes nothing.
+3. Client A finishes and tries to write the old value.
+
+A standalone `SET NX` does not connect the later write to the delete. The claim script creates or reads a shared marker and rechecks the data and its TTL atomically before the loader runs. Delete removes both the data and the marker, including when the data key is absent. The fill script writes only if the same marker remains. In this example, B removes the marker and A's late fill is rejected.
+
+Clients do not wait for a cross-process lock. They can load concurrently against the same marker. The first still-fresh result that reaches the fill script consumes the marker and writes. Later fills are rejected. The script also checks the freshness deadline before consuming the marker. Otherwise an old result delayed past freshness could take the marker from a newer load and prevent that newer result from being stored.
+
+This fence requires participating writers to use the protocol, Redis to retain acknowledged writes, and loaders to read committed source data after claiming the marker. Old v1 writers do not participate and can still overwrite a newer value during a mixed-version rollout. A rejected shared fill does not install into L1. A locally detached load cannot install into L1 either.
+
+## Deadlines and failures
+
+The freshness deadline controls whether a value is fresh. A separate retention deadline limits stale serving. Redis reads include PTTL in one script and the local retention deadline is measured from request start, so network delay cannot extend it. Writes use an absolute `PXAT` deadline. Redis and application host clocks must be sufficiently synchronized.
+
+A fresh L1 hit takes zero Redis round trips. A fresh Redis hit typically takes one. A cold load that fills Redis typically takes three, covering the read, marker claim and conditional fill. The loader is a separate source operation. Stale refreshes, errors, deletes and subscription traffic can add different work.
+
+Redis failures are reported and bypass shared writes. A successful source load can still populate L1. Pub/Sub messages are hints rather than durable history. While disconnected, L1 remains available within its deadline. Each subscription confirmation clears L1 and revokes older local installation rights. Heartbeats keep idle subscriptions alive and receive failures trigger reconnection. The receiving goroutine owns connection closure.

@@ -102,66 +102,81 @@ func waitSubscribers(t *testing.T, p *redis.Pool, channel string, n int64) {
 	t.Fatal("subscription did not become ready")
 }
 func TestRedisDeleteFencesLateLoad(t *testing.T) {
-	p := integrationPool(t)
-	ns := fmt.Sprintf("integration-%d", time.Now().UnixNano())
-	makeClient := func() *client {
-		return New(GetConn(p.Get), Namespace(ns), OnError(func(context.Context, error) {})).(*client)
-	}
-	a, b, third := makeClient(), makeClient(), makeClient()
-	defer a.Close()
-	defer b.Close()
-	defer third.Close()
-	waitSubscribers(t, p, a.deleteChannel(), 3)
-	started, release := make(chan struct{}), make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		var value string
-		done <- a.GetObject(context.Background(), "key", &value, time.Minute, func() (any, error) { close(started); <-release; return "old", nil })
-	}()
-	<-started
-	a.mu.Lock()
-	oldWork := a.loads[a.namespacedKey("key")]
-	a.mu.Unlock()
-	if oldWork == nil {
-		close(release)
-		t.Fatal("missing old load")
-	}
-	if err := b.Delete(context.Background(), "key"); err != nil {
-		close(release)
-		t.Fatal(err)
-	}
-	var fresh string
-	if err := b.GetObject(context.Background(), "key", &fresh, time.Minute, func() (any, error) { return "new", nil }); err != nil {
-		close(release)
-		t.Fatal(err)
-	}
-	waitFill(b, "key")
-	close(release)
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	<-oldWork.done
-	conn := p.Get()
-	raw, err := redis.Bytes(conn.Do("GET", b.namespacedKey("key")))
-	conn.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var persisted struct {
-		Object string `json:"object"`
-	}
-	if err := json.Unmarshal(raw, &persisted); err != nil || persisted.Object != "new" {
-		t.Fatalf("persisted=%s err=%v", raw, err)
-	}
-	a.mem.clear()
-	b.mem.clear()
-	var result string
-	var called atomic.Int32
-	if err := b.GetObject(context.Background(), "key", &result, time.Minute, func() (any, error) { called.Add(1); return "unexpected", nil }); err != nil {
-		t.Fatal(err)
-	}
-	if result != "new" || called.Load() != 0 {
-		t.Fatalf("result=%q loader=%d", result, called.Load())
+	for _, writeBeforeOld := range []bool{false, true} {
+		t.Run(fmt.Sprintf("new-write-first=%v", writeBeforeOld), func(t *testing.T) {
+			p := integrationPool(t)
+			ns := fmt.Sprintf("integration-%d", time.Now().UnixNano())
+			makeClient := func() *client {
+				return New(GetConn(p.Get), Namespace(ns), OnError(func(context.Context, error) {})).(*client)
+			}
+			a, b, third := makeClient(), makeClient(), makeClient()
+			defer a.Close()
+			defer b.Close()
+			defer third.Close()
+			waitSubscribers(t, p, a.deleteChannel(), 3)
+			started, release := make(chan struct{}), make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				var value string
+				done <- a.GetObject(context.Background(), "key", &value, time.Minute, func() (any, error) { close(started); <-release; return "old", nil })
+			}()
+			<-started
+			a.mu.Lock()
+			oldWork := a.loads[a.namespacedKey("key")]
+			a.mu.Unlock()
+			if oldWork == nil {
+				close(release)
+				t.Fatal("missing old load")
+			}
+			if err := b.Delete(context.Background(), "key"); err != nil {
+				close(release)
+				t.Fatal(err)
+			}
+			if writeBeforeOld {
+				var fresh string
+				if err := b.GetObject(context.Background(), "key", &fresh, time.Minute, func() (any, error) { return "new", nil }); err != nil {
+					close(release)
+					t.Fatal(err)
+				}
+				if fresh != "new" {
+					t.Fatalf("fresh=%q", fresh)
+				}
+				waitFill(b, "key")
+			}
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			<-oldWork.done
+			conn := p.Get()
+			raw, err := redis.Bytes(conn.Do("GET", b.namespacedKey("key")))
+			conn.Close()
+			if !writeBeforeOld {
+				if err != redis.ErrNil {
+					t.Fatalf("late fill persisted %s: %v", raw, err)
+				}
+			} else {
+				var persisted struct {
+					Object string `json:"object"`
+				}
+				if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.Object != "new" {
+					t.Fatalf("persisted=%s err=%v", raw, err)
+				}
+			}
+			var result string
+			var called atomic.Int32
+			if err := third.GetObject(context.Background(), "key", &result, time.Minute, func() (any, error) { called.Add(1); return "new", nil }); err != nil {
+				t.Fatal(err)
+			}
+			wantCalls := int32(1)
+			if writeBeforeOld {
+				wantCalls = 0
+			}
+			if result != "new" || called.Load() != wantCalls {
+				t.Fatalf("result=%q loader=%d want=%d", result, called.Load(), wantCalls)
+			}
+			waitFill(third, "key")
+		})
 	}
 }
 func TestRedisOldWireAndDisabledDelete(t *testing.T) {
