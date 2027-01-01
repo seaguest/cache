@@ -72,7 +72,7 @@ func New(options ...Option) Cache {
 		c.logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
 	c.metric = opts.metric
-	c.metric.namespace = opts.namespace
+	c.metric.prefix = opts.namespace + ":"
 	c.metric.separator = opts.separator
 	if !opts.disabled {
 		c.watchDone = make(chan struct{})
@@ -104,7 +104,7 @@ func (c *client) runJanitor() {
 		case <-c.done:
 			return
 		case now := <-t.C:
-			stats := c.mem.clean(now, c.options.namespace, c.options.separator, c.metric.onMetric != nil)
+			stats := c.mem.clean(now, c.metric.prefix, c.options.separator, c.metric.onMetric != nil)
 			for kind, stat := range stats {
 				c.metric.set(kind, MetricTypeCount, stat.count)
 				c.metric.set(kind, MetricTypeMemUsage, stat.bytes)
@@ -127,32 +127,28 @@ func copyValue(src any, dst any) (err error) {
 			err = fmt.Errorf("cache: copy: %v", v)
 		}
 	}()
-	t, err := validTarget(dst)
-	if err != nil {
-		return err
+	value := reflect.ValueOf(dst).Elem()
+	if src == nil {
+		value.SetZero()
+		return nil
 	}
-	tmp := reflect.New(t)
-	if src != nil {
-		if pm, ok := src.(proto.Message); ok && !reflect.ValueOf(pm).IsNil() {
-			if target, ok := dst.(proto.Message); ok && reflect.TypeOf(pm) == reflect.TypeOf(target) {
-				proto.Reset(target)
-				proto.Merge(target, pm)
-				return nil
-			}
-			copied := reflect.ValueOf(proto.Clone(pm))
-			if copied.Type().AssignableTo(t) {
-				tmp.Elem().Set(copied)
-			} else if copied.Kind() == reflect.Pointer && copied.Elem().Type().AssignableTo(t) {
-				tmp.Elem().Set(copied.Elem())
-			} else {
-				return fmt.Errorf("cache: cannot assign %v to %v", copied.Type(), t)
-			}
-		} else if err = deepcopy.CopyTo(src, tmp.Interface()); err != nil {
-			return err
+	if pm, ok := src.(proto.Message); ok && !reflect.ValueOf(pm).IsNil() {
+		if target, ok := dst.(proto.Message); ok && reflect.TypeOf(pm) == reflect.TypeOf(target) {
+			proto.Reset(target)
+			proto.Merge(target, pm)
+			return nil
 		}
+		copied := reflect.ValueOf(proto.Clone(pm))
+		if copied.Type().AssignableTo(value.Type()) {
+			value.Set(copied)
+		} else if copied.Kind() == reflect.Pointer && copied.Elem().Type().AssignableTo(value.Type()) {
+			value.Set(copied.Elem())
+		} else {
+			return fmt.Errorf("cache: cannot assign %v to %v", copied.Type(), value.Type())
+		}
+		return nil
 	}
-	reflect.ValueOf(dst).Elem().Set(tmp.Elem())
-	return nil
+	return deepcopy.CopyTo(src, dst)
 }
 
 func (c *client) GetObject(ctx context.Context, key string, dst any, ttl time.Duration, loader func() (any, error), options ...Option) (err error) {
@@ -169,12 +165,11 @@ func (c *client) GetObject(ctx context.Context, key string, dst any, ttl time.Du
 	if ttl < 0 || ttl%time.Second != 0 || (ttl > 0 && int64(ttl) > math.MaxInt64/int64(c.options.redisTTLFactor)) {
 		return ErrInvalidTTL
 	}
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
+	select {
+	case <-c.done:
 		return errClosed
+	default:
 	}
-	c.mu.Unlock()
 	if c.options.disabled {
 		type loadResult struct {
 			value any
@@ -198,7 +193,15 @@ func (c *client) GetObject(ctx context.Context, key string, dst any, ttl time.Du
 		}
 	}
 	namespaced := c.namespacedKey(key)
-	defer c.metric.observe()(namespaced, MetricTypeGetCache, &err)
+	start := c.metric.start()
+	defer c.metric.finish(namespaced, MetricTypeGetCache, &err, start)
+	current, now := c.localGet(namespaced, start)
+	if current != nil && current.usable(now) && current.fresh(now) {
+		if c.logger != nil {
+			c.logger.Debug("cache lookup", "result", "local_hit")
+		}
+		return copyValue(current.value, dst)
+	}
 	allowStale := c.options.allowStale
 	if len(options) > 0 {
 		readOptions := c.options
@@ -206,14 +209,6 @@ func (c *client) GetObject(ctx context.Context, key string, dst any, ttl time.Du
 			option(&readOptions)
 		}
 		allowStale = readOptions.allowStale
-	}
-	now := time.Now()
-	current := c.localGet(namespaced)
-	if current != nil && current.usable(now) && current.fresh(now) {
-		if c.logger != nil {
-			c.logger.Debug("cache lookup", "result", "local_hit")
-		}
-		return copyValue(current.value, dst)
 	}
 	if c.logger != nil {
 		c.logger.Debug("cache lookup", "result", "local_miss_or_stale")
@@ -246,17 +241,19 @@ func callLoader(load func() (any, error)) (value any, err error) {
 	return load()
 }
 
-func (c *client) localGet(key string) *entry {
-	var metric string
-	observe := c.metric.observe()
-	defer func() { observe(key, metric, nil) }()
+func (c *client) localGet(key string, start time.Time) (*entry, time.Time) {
 	e := c.mem.get(key)
-	if e == nil {
-		metric = MetricTypeGetMemMiss
-	} else if e.fresh(time.Now()) {
-		metric = MetricTypeGetMemHit
-	} else {
-		metric = MetricTypeGetMemExpired
+	now := time.Now()
+	if c.metric.onMetric != nil {
+		var metric string
+		if e == nil {
+			metric = MetricTypeGetMemMiss
+		} else if e.fresh(now) {
+			metric = MetricTypeGetMemHit
+		} else {
+			metric = MetricTypeGetMemExpired
+		}
+		c.metric.record(key, metric, now.Sub(start))
 	}
-	return e
+	return e, now
 }

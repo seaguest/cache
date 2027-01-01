@@ -14,15 +14,15 @@ import (
 )
 
 type load struct {
-	asyncOnce   sync.Once
-	async       atomic.Bool
-	asyncMetric func(string, string, *error)
-	staleReady  chan struct{}
-	ready       chan struct{}
-	done        chan struct{}
-	stale       *entry
-	result      *entry
-	err         error
+	asyncOnce  sync.Once
+	async      atomic.Bool
+	asyncStart time.Time
+	staleReady chan struct{}
+	ready      chan struct{}
+	done       chan struct{}
+	stale      *entry
+	result     *entry
+	err        error
 }
 
 func (w *load) publish(value *entry, err error) { w.result = value; w.err = err; close(w.ready) }
@@ -44,18 +44,19 @@ func (c *client) startLoad(key string, target reflect.Type, ttl time.Duration, l
 		}
 	}
 	work := &load{staleReady: make(chan struct{}), ready: make(chan struct{}), done: make(chan struct{})}
-	if c.metric.onMetric != nil {
-		work.asyncMetric = c.metric.observe()
-	}
+	work.asyncStart = c.metric.start()
 	if c.closed {
 		work.publish(nil, errClosed)
 		close(work.done)
 		return work
 	}
-	if e := c.mem.get(key); e != nil && e.usable(time.Now()) && e.fresh(time.Now()) {
-		work.publish(e, nil)
-		close(work.done)
-		return work
+	if e := c.mem.get(key); e != nil {
+		now := time.Now()
+		if e.usable(now) && e.fresh(now) {
+			work.publish(e, nil)
+			close(work.done)
+			return work
+		}
 	}
 	c.loads[key] = work
 	go c.runLoad(key, target, ttl, loader, work)
@@ -63,7 +64,7 @@ func (c *client) startLoad(key string, target reflect.Type, ttl time.Duration, l
 }
 
 func (c *client) install(key string, w *load, e *entry) {
-	observe := c.metric.observe()
+	started := c.metric.start()
 	c.mu.Lock()
 	installed := !c.closed && c.loads[key] == w
 	if installed {
@@ -71,7 +72,7 @@ func (c *client) install(key string, w *load, e *entry) {
 	}
 	c.mu.Unlock()
 	if installed {
-		observe(key, MetricTypeSetMem, nil)
+		c.metric.finish(key, MetricTypeSetMem, nil, started)
 	}
 }
 
@@ -124,12 +125,15 @@ func (c *client) prepareLoad(key string, target reflect.Type, work *load) (*entr
 	value, err := c.readRedis(key, target)
 	if err != nil {
 		c.report("read Redis", err)
-	} else if value != nil && value.usable(time.Now()) {
-		if value.fresh(time.Now()) {
-			return value, ""
+	} else if value != nil {
+		now := time.Now()
+		if value.usable(now) {
+			if value.fresh(now) {
+				return value, ""
+			}
+			work.stale = value
+			close(work.staleReady)
 		}
-		work.stale = value
-		close(work.staleReady)
 	}
 	if err != nil && !errors.Is(err, errInvalidRecord) {
 		return nil, ""
@@ -146,16 +150,19 @@ func (c *client) prepareLoad(key string, target reflect.Type, work *load) (*entr
 			return nil, ""
 		}
 	}
-	if value != nil && value.usable(time.Now()) && value.fresh(time.Now()) {
-		return value, ""
+	if value != nil {
+		now := time.Now()
+		if value.usable(now) && value.fresh(now) {
+			return value, ""
+		}
 	}
 	return nil, marker
 }
 
 func (c *client) loadEntry(key string, target reflect.Type, ttl time.Duration, loader func() (any, error)) (*entry, []byte, error) {
-	observe := c.metric.observe()
+	started := c.metric.start()
 	value, err := callLoader(loader)
-	observe(key, MetricTypeLoad, &err)
+	c.metric.finish(key, MetricTypeLoad, &err, started)
 	if err != nil {
 		c.report("load source", err)
 		return nil, nil, err
@@ -293,7 +300,7 @@ func (c *client) waitLoad(ctx context.Context, key string, work *load, dst any, 
 }
 
 func (w *load) markAsync(c *client, key string) {
-	if w.asyncMetric == nil {
+	if w.asyncStart.IsZero() {
 		return
 	}
 	w.async.Store(true)
@@ -305,7 +312,7 @@ func (w *load) markAsync(c *client, key string) {
 }
 
 func (w *load) observeAsync(c *client, key string) {
-	if !w.async.Load() || w.asyncMetric == nil {
+	if !w.async.Load() || w.asyncStart.IsZero() {
 		return
 	}
 	select {
@@ -313,5 +320,5 @@ func (w *load) observeAsync(c *client, key string) {
 		return
 	default:
 	}
-	w.asyncOnce.Do(func() { w.asyncMetric(key, MetricTypeAsyncLoad, nil) })
+	w.asyncOnce.Do(func() { c.metric.finish(key, MetricTypeAsyncLoad, nil, w.asyncStart) })
 }

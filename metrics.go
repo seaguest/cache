@@ -26,23 +26,31 @@ const (
 
 type metrics struct {
 	// keys are namespacedKey, need trim namespace
-	namespace string
+	prefix string
 
 	separator string
 
 	onMetric func(key, objectType string, metricType string, count int, elapsedTime time.Duration)
 }
 
-func (m metrics) observe() func(string, string, *error) {
-	start := time.Now()
-	return func(namespacedKey, metric string, err *error) {
-		if m.onMetric == nil || (err != nil && *err != nil) {
-			return
-		}
-		key := strings.TrimPrefix(namespacedKey, m.namespace+":")
-		objectType := strings.SplitN(key, m.separator, 2)[0]
-		m.onMetric(key, objectType, metric, 0, time.Since(start))
+func (m metrics) start() time.Time {
+	if m.onMetric == nil {
+		return time.Time{}
 	}
+	return time.Now()
+}
+
+func (m metrics) finish(key, metric string, err *error, start time.Time) {
+	if m.onMetric == nil || (err != nil && *err != nil) {
+		return
+	}
+	m.record(key, metric, time.Since(start))
+}
+
+func (m metrics) record(namespacedKey, metric string, elapsed time.Duration) {
+	key := strings.TrimPrefix(namespacedKey, m.prefix)
+	objectType, _, _ := strings.Cut(key, m.separator)
+	m.onMetric(key, objectType, metric, 0, elapsed)
 }
 
 func (m metrics) set(objectType, metric string, count int) {

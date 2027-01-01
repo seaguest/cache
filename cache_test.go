@@ -129,7 +129,7 @@ func newTestClient() (*client, *fakeStore) {
 	opts.redisTTLFactor = 4
 	opts.allowStale = true
 	c := &client{options: opts, mem: newLocal(), loads: map[string]*load{}, done: make(chan struct{})}
-	c.metric.namespace = "test"
+	c.metric.prefix = "test:"
 	c.metric.separator = "#"
 	return c, s
 }
@@ -1239,5 +1239,19 @@ func testNilShape[T any](t *testing.T, seed func() *T, zero func(*T) bool) {
 	store.mu.Unlock()
 	if pointer != nil || loads.Load() != 0 || reads != readsBefore+1 || readsAfter != reads {
 		t.Fatalf("pointer=%v loads=%d redis reads=%d->%d->%d", pointer, loads.Load(), readsBefore, reads, readsAfter)
+	}
+}
+
+func TestCachedTypeMismatchPreservesDestination(t *testing.T) {
+	c, _ := newTestClient()
+	defer c.Close()
+	c.mem.set(c.namespacedKey("key"), &entry{value: "wrong type", freshUntil: time.Now().Add(time.Minute)})
+	dst := sample{Name: "unchanged"}
+	err := c.GetObject(context.Background(), "key", &dst, time.Minute, func() (any, error) {
+		t.Fatal("unexpected loader")
+		return nil, nil
+	})
+	if err == nil || dst.Name != "unchanged" {
+		t.Fatalf("err=%v dst=%+v", err, dst)
 	}
 }

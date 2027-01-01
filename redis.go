@@ -96,10 +96,7 @@ func (c *client) report(operation string, err error) {
 	slog.Warn("cache operation failed", "operation", operation)
 }
 
-func (c *client) readRedis(key string, target reflect.Type) (result *entry, err error) {
-	var kind string
-	observe := c.metric.observe()
-	defer func() { observe(key, kind, &err) }()
+func (c *client) readRedis(key string, target reflect.Type) (*entry, error) {
 	start := time.Now()
 	reply, err := c.redisDo(context.Background(), "EVAL", redisReadScript, 1, key)
 	if err != nil {
@@ -113,7 +110,7 @@ func (c *client) readRedis(key string, target reflect.Type) (result *entry, err 
 		return nil, errors.New("cache: invalid Redis read response")
 	}
 	if vals[0] == nil {
-		kind = MetricTypeGetRedisMiss
+		c.metric.finish(key, MetricTypeGetRedisMiss, nil, start)
 		return nil, nil
 	}
 	body, err := redis.Bytes(vals[0], nil)
@@ -128,10 +125,13 @@ func (c *client) readRedis(key string, target reflect.Type) (result *entry, err 
 	if decodeErr != nil {
 		return nil, decodeErr
 	}
-	if e.fresh(time.Now()) {
-		kind = MetricTypeGetRedisHit
-	} else {
-		kind = MetricTypeGetRedisExpired
+	if c.metric.onMetric != nil {
+		now := time.Now()
+		kind := MetricTypeGetRedisExpired
+		if e.fresh(now) {
+			kind = MetricTypeGetRedisHit
+		}
+		c.metric.record(key, kind, now.Sub(start))
 	}
 	return e, nil
 }
@@ -176,7 +176,7 @@ func (c *client) claim(key string, target reflect.Type) (string, *entry, error) 
 }
 
 func (c *client) fillRedis(key, marker string, body []byte, freshUntil, deadline time.Time) (accepted bool, err error) {
-	observe := c.metric.observe()
+	started := c.metric.start()
 	if !time.Now().Before(freshUntil) {
 		return false, nil
 	}
@@ -193,7 +193,7 @@ func (c *client) fillRedis(key, marker string, body []byte, freshUntil, deadline
 	}
 	v, err := redis.Int(reply, nil)
 	if err == nil && v == 1 {
-		observe(key, MetricTypeSetRedis, nil)
+		c.metric.finish(key, MetricTypeSetRedis, nil, started)
 	}
 	return v == 1, err
 }
@@ -209,12 +209,12 @@ func (c *client) Delete(ctx context.Context, key string) (err error) {
 		return errClosed
 	}
 	name := c.namespacedKey(key)
-	defer c.metric.observe()(name, MetricTypeDeleteCache, &err)
+	defer c.metric.finish(name, MetricTypeDeleteCache, &err, c.metric.start())
 	c.invalidate(name)
 	defer c.invalidate(name)
-	delMetric := c.metric.observe()
+	delMetric := c.metric.start()
 	_, err = c.redisDo(ctx, "DEL", name, markerKey(name))
-	delMetric(name, MetricTypeDeleteRedis, &err)
+	c.metric.finish(name, MetricTypeDeleteRedis, &err, delMetric)
 	if err != nil {
 		return err
 	}
@@ -226,10 +226,10 @@ func (c *client) Delete(ctx context.Context, key string) (err error) {
 }
 
 func (c *client) invalidate(name string) {
-	observe := c.metric.observe()
+	started := c.metric.start()
 	c.mu.Lock()
 	c.mem.delete(name)
 	delete(c.loads, name)
 	c.mu.Unlock()
-	observe(name, MetricTypeDeleteMem, nil)
+	c.metric.finish(name, MetricTypeDeleteMem, nil, started)
 }

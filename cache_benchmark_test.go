@@ -158,3 +158,26 @@ func BenchmarkTimeout(b *testing.B) {
 	b.StopTimer()
 	b.ReportMetric(float64(loads.Load())/float64(b.N), "source/op")
 }
+
+// BenchmarkL1Parallel measures strict concurrent local reads with metrics enabled.
+func BenchmarkL1Parallel(b *testing.B) {
+	c, _ := newTestClient()
+	defer c.Close()
+	c.metric.onMetric = func(string, string, string, int, time.Duration) {}
+	value := &benchSample{Name: "sample", Nested: map[string][]string{"value": {strings.Repeat("a", 1024)}}}
+	until := time.Now().Add(time.Hour)
+	c.mem.set(c.namespacedKey("item"), &entry{value: value, size: 1024, freshUntil: until, serveUntil: until})
+	loader := func() (any, error) { panic("unexpected load") }
+	strict := AllowStale(false)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			var dst benchSample
+			if err := c.GetObject(context.Background(), "item", &dst, time.Hour, loader, strict); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+}

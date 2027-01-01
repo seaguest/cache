@@ -87,7 +87,7 @@ func (l *local) clear() {
 
 type localStat struct{ count, bytes int }
 
-func (l *local) clean(now time.Time, namespace, separator string, collect bool) map[string]localStat {
+func (l *local) clean(now time.Time, prefix, separator string, collect bool) map[string]localStat {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var result map[string]localStat
@@ -100,7 +100,7 @@ func (l *local) clean(now time.Time, namespace, separator string, collect bool) 
 		if !item.value.usable(now) {
 			l.remove(el)
 		} else if collect {
-			kind := strings.SplitN(strings.TrimPrefix(item.key, namespace+":"), separator, 2)[0]
+			kind, _, _ := strings.Cut(strings.TrimPrefix(item.key, prefix), separator)
 			stat := result[kind]
 			stat.count++
 			stat.bytes += item.value.size
