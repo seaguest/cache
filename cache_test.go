@@ -1191,3 +1191,53 @@ func TestAllowStalePerReadOverridesClient(t *testing.T) {
 		})
 	}
 }
+
+func TestNilSurvivesDestinationShapeChanges(t *testing.T) {
+	t.Run("struct", func(t *testing.T) {
+		testNilShape(t, func() *sample { return &sample{Name: "previous"} }, func(v *sample) bool { return v.Name == "" })
+	})
+	t.Run("protobuf", func(t *testing.T) {
+		testNilShape(t, func() *structpb.Value { return structpb.NewStringValue("previous") }, func(v *structpb.Value) bool { return v.Kind == nil })
+	})
+}
+
+func testNilShape[T any](t *testing.T, seed func() *T, zero func(*T) bool) {
+	t.Helper()
+	writer, store := newTestClient()
+	defer writer.Close()
+	var source *T
+	var initial *T
+	if err := writer.GetObject(context.Background(), "shape", &initial, time.Minute, func() (any, error) { return source, nil }); err != nil {
+		t.Fatal(err)
+	}
+	waitFill(writer, "shape")
+	reader, _ := newTestClient()
+	defer reader.Close()
+	reader.options.getConn = func() redis.Conn { return fakeConn{store} }
+	var loads atomic.Int32
+	unexpected := func() (any, error) { loads.Add(1); return seed(), nil }
+	store.mu.Lock()
+	readsBefore := store.reads
+	store.mu.Unlock()
+	value := seed()
+	if err := reader.GetObject(context.Background(), "shape", value, time.Minute, unexpected); err != nil {
+		t.Fatal(err)
+	}
+	if !zero(value) {
+		t.Fatalf("value destination not reset: %+v", value)
+	}
+	waitFill(reader, "shape")
+	store.mu.Lock()
+	reads := store.reads
+	store.mu.Unlock()
+	pointer := seed()
+	if err := reader.GetObject(context.Background(), "shape", &pointer, time.Minute, unexpected); err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	readsAfter := store.reads
+	store.mu.Unlock()
+	if pointer != nil || loads.Load() != 0 || reads != readsBefore+1 || readsAfter != reads {
+		t.Fatalf("pointer=%v loads=%d redis reads=%d->%d->%d", pointer, loads.Load(), readsBefore, reads, readsAfter)
+	}
+}

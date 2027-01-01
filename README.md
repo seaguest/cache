@@ -14,7 +14,6 @@ err := c.GetObject(ctx, key, &product, 5*time.Minute, func() (any, error) {
     defer cancel()
     return products.Find(loadCtx, shopID, productID)
 })
-
 ```
 
 After the source transaction commits, invalidate the cached value.
@@ -39,9 +38,9 @@ pool := &redis.Pool{
             redis.DialWriteTimeout(time.Second))
     },
 }
+defer pool.Close()
 c := cache.New(cache.GetConn(pool.Get))
 defer c.Close()
-// The application owns and closes pool, after closing the cache.
 ```
 
 Reserve pool capacity for the subscription. `Wait: false` makes pool exhaustion visible to the cache. With `Wait: true`, `pool.Get` can block independently of a caller's context. A caller may stop waiting, but the shared operation cannot interrupt that callback.

@@ -19,7 +19,7 @@ type record struct {
 }
 
 func encodeRecord(value any, freshUntil time.Time) ([]byte, error) {
-	r := record{Nil: nilValue(value)}
+	r := record{Nil: value == nil}
 	if !freshUntil.IsZero() {
 		r.FreshUntil = freshUntil.UnixMilli()
 	}
@@ -42,6 +42,12 @@ func normalizeValue(value any) any {
 		return nil
 	}
 	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface:
+		if v.IsNil() {
+			return nil
+		}
+	}
 	if v.Kind() == reflect.Struct {
 		ptr := reflect.New(v.Type())
 		if _, ok := ptr.Interface().(proto.Message); ok {
@@ -52,18 +58,6 @@ func normalizeValue(value any) any {
 	return value
 }
 
-func nilValue(value any) bool {
-	if value == nil {
-		return true
-	}
-	v := reflect.ValueOf(value)
-	switch v.Kind() {
-	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface:
-		return v.IsNil()
-	}
-	return false
-}
-
 func decodeEntry(body []byte, pttl int64, start time.Time, target reflect.Type) (*entry, error) {
 	var raw record
 	if err := json.Unmarshal(body, &raw); err != nil {
@@ -72,12 +66,14 @@ func decodeEntry(body []byte, pttl int64, start time.Time, target reflect.Type) 
 	if raw.Value == nil || (raw.Nil && string(raw.Value) != "null") {
 		return nil, errInvalidRecord
 	}
-	dst := reflect.New(target)
+	var value any
 	if !raw.Nil {
+		dst := reflect.New(target)
 		if message, ok := dst.Interface().(proto.Message); ok {
 			if err := protojson.Unmarshal(raw.Value, message); err != nil {
 				return nil, err
 			}
+			value = message
 		} else if target.Kind() == reflect.Pointer {
 			fresh := reflect.New(target.Elem())
 			if message, ok := fresh.Interface().(proto.Message); ok {
@@ -88,13 +84,13 @@ func decodeEntry(body []byte, pttl int64, start time.Time, target reflect.Type) 
 			} else if err := json.Unmarshal(raw.Value, dst.Interface()); err != nil {
 				return nil, err
 			}
-		} else if err := json.Unmarshal(raw.Value, dst.Interface()); err != nil {
-			return nil, err
+			value = dst.Elem().Interface()
+		} else {
+			if err := json.Unmarshal(raw.Value, dst.Interface()); err != nil {
+				return nil, err
+			}
+			value = dst.Elem().Interface()
 		}
-	}
-	var value any = dst.Elem().Interface()
-	if _, ok := dst.Interface().(proto.Message); ok {
-		value = dst.Interface()
 	}
 	e := &entry{value: value, size: len(body)}
 	if raw.FreshUntil != 0 {

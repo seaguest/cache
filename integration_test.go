@@ -157,9 +157,9 @@ func TestRedisDeleteFencesLateLoad(t *testing.T) {
 				}
 			} else {
 				var persisted struct {
-					Object string `json:"value"`
+					Value string `json:"value"`
 				}
-				if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.Object != "new" {
+				if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.Value != "new" {
 					t.Fatalf("persisted=%s err=%v", raw, err)
 				}
 			}
@@ -443,9 +443,9 @@ func TestPublishedLoadExpiryAndFillMarker(t *testing.T) {
 			raw, err := redis.Bytes(conn.Do("GET", c.namespacedKey("key")))
 			conn.Close()
 			var persisted struct {
-				Object string `json:"value"`
+				Value string `json:"value"`
 			}
-			if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.Object != "new" {
+			if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.Value != "new" {
 				t.Fatalf("shared=%s err=%v", raw, err)
 			}
 			c.mem.clear()
@@ -501,9 +501,9 @@ func TestRedisConcurrentFillsFirstWriterWins(t *testing.T) {
 	raw, err := redis.Bytes(conn.Do("GET", a.namespacedKey("k")))
 	conn.Close()
 	var item struct {
-		Object string `json:"value"`
+		Value string `json:"value"`
 	}
-	if err != nil || json.Unmarshal(raw, &item) != nil || item.Object != "winner" {
+	if err != nil || json.Unmarshal(raw, &item) != nil || item.Value != "winner" {
 		t.Fatalf("shared=%s err=%v", raw, err)
 	}
 	var value string

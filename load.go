@@ -261,7 +261,7 @@ func (c *client) waitLoad(ctx context.Context, key string, work *load, dst any, 
 		case <-c.done:
 			return errClosed
 		}
-		// A completed fresh value wins; a still-usable stale value wins over a load error.
+		// A completed fresh value wins. A usable stale value wins over a load error.
 		select {
 		case <-work.ready:
 			if work.err == nil {

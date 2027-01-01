@@ -8,33 +8,16 @@ import (
 )
 
 type options struct {
-	namespace string
-
-	// Separator divides the metric object type from the remainder of a key.
-	separator string
-
-	// CleanInterval controls local expired-entry cleanup.
-	cleanInterval time.Duration
-
-	allowStale bool
-
-	// Disabled bypasses cache reads; deletion still uses Redis.
-	disabled bool
-
-	// RedisTTLFactor sets the ratio of shared retention to freshness TTL.
+	namespace      string
+	separator      string
+	cleanInterval  time.Duration
+	allowStale     bool
+	disabled       bool
 	redisTTLFactor int
-
-	// GetConn retrieves a connection owned by the caller-provided pool.
-	getConn func() redis.Conn
-
-	// Metric holds the optional metric callback.
-	metric metrics
-
-	// OnError receives background and infrastructure errors.
-	onError func(ctx context.Context, err error)
-
-	// DebugLog enables cache debug events without keys or values.
-	debugLog bool
+	getConn        func() redis.Conn
+	metric         metrics
+	onError        func(ctx context.Context, err error)
+	debugLog       bool
 }
 
 // Option configures a client. AllowStale may also be supplied per read.
@@ -75,7 +58,7 @@ func RedisTTLFactor(redisTTLFactor int) Option {
 	}
 }
 
-// GetConn supplies Redis connections; the application owns the pool.
+// GetConn supplies Redis connections. The application owns the pool.
 func GetConn(getConn func() redis.Conn) Option {
 	return func(o *options) {
 		o.getConn = getConn
