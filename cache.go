@@ -1,351 +1,282 @@
 package cache
 
-/*
-Cache Library with Structured Logging Support
-
-This package provides a two-tier caching system with Redis and in-memory storage.
-Debug logging can be enabled using the DebugLog option to log cache operations.
-
-Example usage with debug logging:
-	c := cache.New(
-		cache.GetConn(redisPool.Get),
-		cache.Namespace("myapp"),
-		cache.Separator("#"),
-		cache.DebugLog(true), // Enable debug logging
-		cache.OnError(func(ctx context.Context, err error) {
-			log.Printf("Cache error: %+v", err)
-		}),
-	)
-*/
-
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
-	"strings"
+	"reflect"
+	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/gomodule/redigo/redis"
-	"github.com/pkg/errors"
+	"github.com/redis/go-redis/v9"
 	"github.com/seaguest/deepcopy"
-	"golang.org/x/sync/singleflight"
+	"google.golang.org/protobuf/proto"
 )
 
-var (
-	ErrIllegalTTL = errors.New("illegal ttl, must be in whole numbers of seconds, no fractions")
-)
+// ErrInvalidTTL indicates a negative, fractional-second, or overflowing TTL.
+var ErrInvalidTTL = errors.New("invalid ttl, must be non-negative whole seconds")
+var errClosed = errors.New("cache: closed")
 
-const (
-	defaultNamespace = "default"
-)
+const defaultNamespace = "default"
 
+// Cache is a read-through cache with shared invalidation.
 type Cache interface {
-	// GetObject loader function f() will be called in case cache all miss
-	// suggest to use object_type#id as key or any other pattern which can easily extract object, aggregate metric for same object in onMetric
-	GetObject(ctx context.Context, key string, obj any, ttl time.Duration, f func() (any, error), opts ...Option) error
-
+	// GetObject returns the cached object or calls load on a miss.
+	GetObject(ctx context.Context, key string, dst any, ttl time.Duration, load func() (any, error), opts ...Option) error
+	// Delete invalidates key across cache instances.
 	Delete(ctx context.Context, key string) error
+	// Close stops cache-owned background work.
+	Close() error
 }
 
-type cache struct {
-	options Options
-
-	// rds cache, handles redis level cache
-	rds *redisCache
-
-	// mem cache, handles in-memory cache
-	mem *memCache
-
-	sfg singleflight.Group
-
-	metric Metrics
-
-	logger *slog.Logger
+type client struct {
+	options       options
+	rdb           *redis.Client
+	workCtx       context.Context
+	cancelWork    context.CancelFunc
+	mem           *local
+	metric        metrics
+	logger        *slog.Logger
+	mu            sync.Mutex
+	loads         map[string]*load
+	loadHandoff   chan loadRequest
+	idleLoads     atomic.Int32
+	deleteCancels map[uint64]context.CancelFunc
+	nextDelete    uint64
+	closed        bool
+	watchDone     chan struct{}
+	closeOnce     sync.Once
 }
 
-func New(options ...Option) Cache {
-	c := &cache{}
+// New constructs a cache. The caller owns and closes rdb.
+func New(rdb *redis.Client, options ...Option) Cache {
 	opts := newOptions(options...)
-
-	// set default namespace if missing
-	if opts.Namespace == "" {
-		opts.Namespace = defaultNamespace
+	if opts.namespace == "" {
+		opts.namespace = defaultNamespace
 	}
-
-	// set separator
-	if opts.Separator == "" {
-		panic("Separator unspecified")
+	if opts.separator == "" {
+		opts.separator = "#"
 	}
-
-	// set default RedisTTLFactor to 4 if missing
-	if opts.RedisTTLFactor == 0 {
-		opts.RedisTTLFactor = 4
+	if opts.redisTTLFactor == 0 {
+		opts.redisTTLFactor = 4
 	}
-
-	// if get policy is not specified, use returnExpired policy, return data even if data is expired.
-	if opts.GetPolicy == 0 {
-		opts.GetPolicy = GetPolicyReturnExpired
+	if opts.redisTTLFactor < 1 {
+		panic("RedisTTLFactor must be positive")
 	}
-
-	// set default CleanInterval to 10s if missing
-	if opts.CleanInterval == 0 {
-		opts.CleanInterval = time.Second * 10
-	} else if opts.CleanInterval < time.Second {
+	if opts.cleanInterval == 0 {
+		opts.cleanInterval = 10 * time.Second
+	} else if opts.cleanInterval < time.Second {
 		panic("CleanInterval must be second at least")
 	}
-
-	if opts.OnError == nil {
-		panic("OnError is nil")
+	if rdb == nil {
+		panic("Redis client is nil")
 	}
-
-	c.options = opts
-	c.metric = opts.Metric
-	c.metric.namespace = opts.Namespace
-	c.metric.separator = opts.Separator
-	c.mem = newMemCache(opts.CleanInterval, c.metric)
-	c.rds = newRedisCache(opts.GetConn, opts.RedisTTLFactor, c.metric)
-	go c.watchDelete()
-
-	// Set up logger based on debug option
-	var logLevel slog.Leveler = slog.LevelInfo
-	if opts.DebugLog {
-		logLevel = slog.LevelDebug
+	timeout := redisTimeout
+	for _, configured := range []time.Duration{rdb.Options().ReadTimeout, rdb.Options().WriteTimeout} {
+		if configured > 0 && configured < timeout {
+			timeout = configured
+		}
 	}
-	c.logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
-		Level: logLevel,
-	}))
+	workCtx, cancelWork := context.WithCancel(context.Background())
+	cacheRedis := rdb
+	if !rdb.Options().ContextTimeoutEnabled {
+		cacheRedis = rdb.WithTimeout(timeout)
+	}
+	c := &client{rdb: cacheRedis, workCtx: workCtx, cancelWork: cancelWork, options: opts, mem: newLocal(), loads: make(map[string]*load)}
+	if opts.debugLog {
+		c.logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	}
+	c.metric = opts.metric
+	c.metric.prefix = opts.namespace + ":"
+	c.metric.separator = opts.separator
+	if !opts.disabled {
+		c.loadHandoff = make(chan loadRequest)
+		c.watchDone = make(chan struct{})
+		go c.runJanitor()
+		go c.watchInvalidations()
+	}
 	return c
 }
 
-func (c *cache) GetObject(ctx context.Context, key string, obj any, ttl time.Duration, f func() (any, error), opts ...Option) error {
-	opt := newOptions(opts...)
-
-	c.logger.Debug("[seaguest/cache] GetObject called", "key", key, "ttl", ttl)
-	defer c.logger.Debug("[seaguest/cache] GetObject completed", "key", key, "ttl", ttl, "obj", obj)
-
-	// is disabled, call loader function
-	if c.options.Disabled {
-		o, err := f()
-		if err != nil {
-			return err
+func (c *client) Close() error {
+	c.closeOnce.Do(func() {
+		c.mu.Lock()
+		c.closed = true
+		c.cancelWork()
+		for _, cancel := range c.deleteCancels {
+			cancel()
 		}
-		return c.copy(ctx, o, obj)
-	}
-
-	done := make(chan error)
-	var err error
-	go func() {
-		done <- c.getObject(ctx, key, obj, ttl, f, opt)
-	}()
-
-	select {
-	case err = <-done:
-	case <-ctx.Done():
-		err = errors.WithStack(ctx.Err())
-	}
-	return err
-}
-
-func (c *cache) getObject(ctx context.Context, key string, obj any, ttl time.Duration, f func() (any, error), opt Options) (err error) {
-	if ttl > ttl.Truncate(time.Second) {
-		return errors.WithStack(ErrIllegalTTL)
-	}
-
-	var expired bool
-	namespacedKey := c.namespacedKey(key)
-	defer c.metric.Observe()(namespacedKey, MetricTypeGetCache, &err)
-
-	// use GetCachePolicy from inout if provided, otherwise take from global options.
-	getPolicy := opt.GetPolicy
-	if getPolicy == 0 {
-		getPolicy = c.options.GetPolicy
-	}
-
-	var it *Item
-	defer func() {
-		if expired && getPolicy == GetPolicyReloadOnExpiry {
-			it, err = c.resetObject(ctx, namespacedKey, ttl, f, opt)
-		}
-		// deepcopy before return
-		if err == nil {
-			err = c.copy(ctx, it.Object, obj)
-		}
-
-		// if expired and get policy is not ReloadOnExpiry, then do a async load.
-		if expired && getPolicy != GetPolicyReloadOnExpiry {
-			go func() {
-				// async load metric
-				defer c.metric.Observe()(namespacedKey, MetricTypeAsyncLoad, nil)
-
-				_, resetErr := c.resetObject(ctx, namespacedKey, ttl, f, opt)
-				if resetErr != nil {
-					c.options.OnError(ctx, errors.WithStack(resetErr))
-					return
-				}
-			}()
-		}
-	}()
-
-	// try to retrieve from local cache, return if found
-	it = c.mem.get(namespacedKey)
-	if it != nil {
-		if it.Expired() {
-			expired = true
-		}
-		return
-	}
-
-	var itf interface{}
-	itf, err, _ = c.sfg.Do(namespacedKey+"_get", func() (interface{}, error) {
-		// try to retrieve from redis, return if found
-		v, redisErr := c.rds.get(namespacedKey, obj)
-		if redisErr != nil {
-			return nil, errors.WithStack(redisErr)
-		}
-		if v != nil {
-			if v.Expired() {
-				expired = true
-			} else {
-				// update memory cache since it is not previously found in mem
-				c.mem.set(namespacedKey, v)
-			}
-			return v, nil
-		}
-		return c.resetObject(ctx, namespacedKey, ttl, f, opt)
+		c.loads = make(map[string]*load)
+		c.mem.clear()
+		c.mu.Unlock()
 	})
-	if err != nil {
-		return
-	}
-	it = itf.(*Item)
-	return
-}
-
-// resetObject load fresh data to redis and in-memory with loader function
-func (c *cache) resetObject(ctx context.Context, namespacedKey string, ttl time.Duration, f func() (any, error), opt Options) (*Item, error) {
-	itf, err, _ := c.sfg.Do(namespacedKey+"_reset", func() (it interface{}, err error) {
-		// add metric for a fresh load
-		defer c.metric.Observe()(namespacedKey, MetricTypeLoad, &err)
-
-		defer func() {
-			if r := recover(); r != nil {
-				switch v := r.(type) {
-				case error:
-					err = errors.WithStack(v)
-				default:
-					err = errors.New(fmt.Sprint(r))
-				}
-				c.options.OnError(ctx, err)
-			}
-		}()
-
-		var o interface{}
-		o, err = f()
-		if err != nil {
-			return
-		}
-
-		// update local mem first
-		c.mem.set(namespacedKey, newItem(o, ttl))
-
-		it, err = c.rds.set(namespacedKey, o, ttl)
-		if err != nil {
-			return
-		}
-		return
-	})
-	if err != nil {
-		return nil, err
-	}
-	return itf.(*Item), nil
-}
-
-func (c *cache) DeleteFromMem(key string) {
-	namespacedKey := c.namespacedKey(key)
-	c.mem.delete(namespacedKey)
-}
-
-func (c *cache) DeleteFromRedis(key string) error {
-	namespacedKey := c.namespacedKey(key)
-	return c.rds.delete(namespacedKey)
-}
-
-// Delete notify all cache instances to delete cache key
-func (c *cache) Delete(ctx context.Context, key string) (err error) {
-	namespacedKey := c.namespacedKey(key)
-	defer c.metric.Observe()(namespacedKey, MetricTypeDeleteCache, &err)
-
-	// delete redis, then pub to delete cache
-	if err = c.rds.delete(namespacedKey); err != nil {
-		err = errors.WithStack(err)
-		return
-	}
-
-	conn := c.options.GetConn()
-	defer conn.Close()
-
-	_, err = conn.Do("PUBLISH", c.deleteChannel(), namespacedKey)
-	if err != nil {
-		c.options.OnError(ctx, errors.WithStack(err))
-	}
-	return
-}
-
-// copy object to return, to avoid dirty data
-func (c *cache) copy(ctx context.Context, src, dst any) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			switch v := r.(type) {
-			case error:
-				err = errors.WithStack(v)
-			default:
-				err = errors.New(fmt.Sprint(r))
-			}
-			c.options.OnError(ctx, err)
-		}
-		c.logger.Debug("[seaguest/cache] Copy completed", "src", src, "dst", dst, "err", err)
-	}()
-
-	err = deepcopy.CopyTo(src, dst)
-	if err != nil {
-		return errors.WithStack(err)
-	}
 	return nil
 }
 
-func (c *cache) namespacedKey(key string) string {
-	return c.options.Namespace + ":" + key
-}
-
-func (c *cache) deleteChannel() string {
-	return c.options.Namespace + ":delete_channel"
-}
-
-// watchDelete watch the delete channel and delete the cache from mem
-func (c *cache) watchDelete() {
-	ctx := context.Background()
-begin:
-	conn := c.options.GetConn()
-	defer conn.Close()
-
-	psc := redis.PubSubConn{Conn: conn}
-	if err := psc.Subscribe(c.deleteChannel()); err != nil {
-		c.options.OnError(ctx, errors.WithStack(err))
-		return
-	}
-
+func (c *client) namespacedKey(key string) string { return c.options.namespace + ":" + key }
+func (c *client) deleteChannel() string           { return c.options.namespace + ":delete_channel" }
+func (c *client) runJanitor() {
+	t := time.NewTicker(c.options.cleanInterval)
+	defer t.Stop()
 	for {
-		switch v := psc.Receive().(type) {
-		case redis.Message:
-			key := string(v.Data)
-			c.mem.delete(key)
-		case error:
-			c.options.OnError(ctx, errors.WithStack(v))
-			time.Sleep(time.Second) // Wait for a second before attempting to receive messages again
-			if strings.Contains(v.Error(), "use of closed network connection") || strings.Contains(v.Error(), "connect: connection refused") {
-				// if connection becomes invalid, then restart watch with new conn
-				goto begin
+		select {
+		case <-c.workCtx.Done():
+			return
+		case now := <-t.C:
+			stats := c.mem.clean(now, c.metric.prefix, c.options.separator, c.metric.onMetric != nil)
+			for kind, stat := range stats {
+				c.metric.set(kind, MetricTypeCount, stat.count)
+				c.metric.set(kind, MetricTypeMemUsage, stat.bytes)
 			}
 		}
 	}
+}
+
+func validTarget(dst any) (reflect.Type, error) {
+	v := reflect.ValueOf(dst)
+	if !v.IsValid() || v.Kind() != reflect.Pointer || v.IsNil() {
+		return nil, errors.New("cache: dst must be a non-nil pointer")
+	}
+	return v.Elem().Type(), nil
+}
+
+func copyValue(src any, dst any) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("cache: copy: %v", v)
+		}
+	}()
+	value := reflect.ValueOf(dst).Elem()
+	if src == nil {
+		value.SetZero()
+		return nil
+	}
+	if pm, ok := src.(proto.Message); ok && !reflect.ValueOf(pm).IsNil() {
+		if target, ok := dst.(proto.Message); ok && reflect.TypeOf(pm) == reflect.TypeOf(target) {
+			proto.Reset(target)
+			proto.Merge(target, pm)
+			return nil
+		}
+		copied := reflect.ValueOf(proto.Clone(pm))
+		if copied.Type().AssignableTo(value.Type()) {
+			value.Set(copied)
+		} else if copied.Kind() == reflect.Pointer && copied.Elem().Type().AssignableTo(value.Type()) {
+			value.Set(copied.Elem())
+		} else {
+			return fmt.Errorf("cache: cannot assign %v to %v", copied.Type(), value.Type())
+		}
+		return nil
+	}
+	return deepcopy.CopyTo(src, dst)
+}
+
+func (c *client) GetObject(ctx context.Context, key string, dst any, ttl time.Duration, loader func() (any, error), options ...Option) (err error) {
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	target, err := validTarget(dst)
+	if err != nil {
+		return err
+	}
+	if loader == nil {
+		return errors.New("cache: nil loader")
+	}
+	if ttl < 0 || ttl%time.Second != 0 || (ttl > 0 && int64(ttl) > math.MaxInt64/int64(c.options.redisTTLFactor)) {
+		return ErrInvalidTTL
+	}
+	select {
+	case <-c.workCtx.Done():
+		return errClosed
+	default:
+	}
+	if c.options.disabled {
+		type loadResult struct {
+			value any
+			err   error
+		}
+		result := make(chan loadResult, 1)
+		go func() { value, err := callLoader(loader); result <- loadResult{value, err} }()
+		select {
+		case got := <-result:
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if got.err != nil {
+				return got.err
+			}
+			return copyValue(got.value, dst)
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.workCtx.Done():
+			return errClosed
+		}
+	}
+	namespaced := c.namespacedKey(key)
+	start := c.metric.start()
+	defer c.metric.finish(namespaced, MetricTypeGetCache, &err, start)
+	current, now := c.localGet(namespaced, start)
+	if current != nil && current.usable(now) && current.fresh(now) {
+		if c.logger != nil {
+			c.logger.Debug("cache lookup", "result", "local_hit")
+		}
+		return copyValue(current.value, dst)
+	}
+	allowStale := c.options.allowStale
+	if len(options) > 0 {
+		readOptions := c.options
+		for _, option := range options {
+			option(&readOptions)
+		}
+		allowStale = readOptions.allowStale
+	}
+	if c.logger != nil {
+		c.logger.Debug("cache lookup", "result", "local_miss_or_stale")
+	}
+	if current != nil && current.usable(now) && allowStale {
+		work := c.startLoad(namespaced, target, ttl, loader, true)
+		select {
+		case <-work.ready:
+			if work.err == nil {
+				return copyValue(work.result.value, dst)
+			}
+		default:
+		}
+		if current.usable(time.Now()) {
+			work.markAsync(c, namespaced)
+			return copyValue(current.value, dst)
+		}
+		return c.waitLoad(ctx, namespaced, work, dst, true)
+	}
+	work := c.startLoad(namespaced, target, ttl, loader, allowStale)
+	return c.waitLoad(ctx, namespaced, work, dst, allowStale)
+}
+
+func callLoader(load func() (any, error)) (value any, err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("cache: loader panic: %v", v)
+		}
+	}()
+	return load()
+}
+
+func (c *client) localGet(key string, start time.Time) (*entry, time.Time) {
+	e := c.mem.get(key)
+	now := time.Now()
+	if c.metric.onMetric != nil {
+		var metric string
+		if e == nil {
+			metric = MetricTypeGetMemMiss
+		} else if e.fresh(now) {
+			metric = MetricTypeGetMemHit
+		} else {
+			metric = MetricTypeGetMemExpired
+		}
+		c.metric.record(key, metric, now.Sub(start))
+	}
+	return e, now
 }

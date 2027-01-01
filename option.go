@@ -3,115 +3,88 @@ package cache
 import (
 	"context"
 	"time"
-
-	"github.com/gomodule/redigo/redis"
 )
 
-type GetCachePolicy int
-
-const (
-	GetPolicyReturnExpired GetCachePolicy = iota + 1
-	GetPolicyReloadOnExpiry
-)
-
-type Options struct {
-	Namespace string
-
-	// key should be in format object_type{Separator}id
-	// can be : or ; or #
-	Separator string
-
-	// clean interval for in-memory cache
-	CleanInterval time.Duration
-
-	// get policy when data is expired, ReturnExpired or ReloadOnExpiry
-	GetPolicy GetCachePolicy
-
-	// will call loader function when disabled id true
-	Disabled bool
-
-	// redis ttl = ttl*RedisTTLFactor, data in redis lives longer than memory cache.
-	RedisTTLFactor int
-
-	// retrieve redis connection
-	GetConn func() redis.Conn
-
-	// metrics
-	Metric Metrics
-
-	// must be provided for cache initialization, handle internal error
-	OnError func(ctx context.Context, err error)
-
-	// enable debug logging for cache operations
-	DebugLog bool
+type options struct {
+	namespace      string
+	separator      string
+	cleanInterval  time.Duration
+	allowStale     bool
+	disabled       bool
+	redisTTLFactor int
+	metric         metrics
+	onError        func(ctx context.Context, err error)
+	debugLog       bool
 }
 
-type Option func(*Options)
+// Option configures a client. AllowStale may also be supplied per read.
+type Option func(*options)
 
+// Namespace sets the Redis key namespace.
 func Namespace(namespace string) Option {
-	return func(o *Options) {
-		o.Namespace = namespace
+	return func(o *options) {
+		o.namespace = namespace
 	}
 }
 
+// Separator sets the separator used for metric object types.
 func Separator(separator string) Option {
-	return func(o *Options) {
-		o.Separator = separator
+	return func(o *options) {
+		o.separator = separator
 	}
 }
 
+// CleanInterval sets the expired local entry cleanup interval.
 func CleanInterval(cleanInterval time.Duration) Option {
-	return func(o *Options) {
-		o.CleanInterval = cleanInterval
+	return func(o *options) {
+		o.cleanInterval = cleanInterval
 	}
 }
 
+// Disabled bypasses cache reads while preserving Delete.
 func Disabled(disabled bool) Option {
-	return func(o *Options) {
-		o.Disabled = disabled
+	return func(o *options) {
+		o.disabled = disabled
 	}
 }
 
+// RedisTTLFactor sets shared retention as a multiple of the freshness TTL.
 func RedisTTLFactor(redisTTLFactor int) Option {
-	return func(o *Options) {
-		o.RedisTTLFactor = redisTTLFactor
+	return func(o *options) {
+		o.redisTTLFactor = redisTTLFactor
 	}
 }
 
-func GetConn(getConn func() redis.Conn) Option {
-	return func(o *Options) {
-		o.GetConn = getConn
-	}
-}
-
+// OnMetric registers a metric callback.
 func OnMetric(onMetric func(key, objectType string, metricType string, count int, elapsedTime time.Duration)) Option {
-	return func(o *Options) {
-		o.Metric = Metrics{
+	return func(o *options) {
+		o.metric = metrics{
 			onMetric: onMetric,
 		}
 	}
 }
 
+// OnError registers a background and infrastructure error callback.
 func OnError(onError func(ctx context.Context, err error)) Option {
-	return func(o *Options) {
-		o.OnError = onError
+	return func(o *options) {
+		o.onError = onError
 	}
 }
 
-func GetPolicy(getPolicy GetCachePolicy) Option {
-	return func(o *Options) {
-		o.GetPolicy = getPolicy
-	}
+// AllowStale controls whether a read may return a usable stale value.
+func AllowStale(allow bool) Option {
+	return func(o *options) { o.allowStale = allow }
 }
 
+// DebugLog enables debug events without logging keys or values.
 func DebugLog(debugLog bool) Option {
-	return func(o *Options) {
-		o.DebugLog = debugLog
+	return func(o *options) {
+		o.debugLog = debugLog
 	}
 }
 
-func newOptions(opts ...Option) Options {
-	opt := Options{}
+func newOptions(opts ...Option) options {
+	opt := options{allowStale: true}
 	for _, o := range opts {
 		o(&opt)
 	}
