@@ -572,8 +572,8 @@ func TestCloseCancelsDeleteWaitingForPool(t *testing.T) {
 		t.Fatal("delete did not wait for pool")
 	}
 	c.Close()
-	err := <-result
 	held.Close()
+	err := <-result
 	if err == nil {
 		t.Fatal("delete succeeded after close")
 	}

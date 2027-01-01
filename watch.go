@@ -11,7 +11,7 @@ func (c *client) watchInvalidations() {
 	defer close(c.watchDone)
 	for {
 		select {
-		case <-c.done:
+		case <-c.workCtx.Done():
 			return
 		default:
 		}
@@ -22,7 +22,7 @@ func (c *client) watchInvalidations() {
 			defer ticker.Stop()
 			for {
 				select {
-				case <-c.done:
+				case <-c.workCtx.Done():
 					_ = ps.Close()
 					return
 				case <-finished:
@@ -36,14 +36,14 @@ func (c *client) watchInvalidations() {
 		close(finished)
 		_ = ps.Close()
 		select {
-		case <-c.done:
+		case <-c.workCtx.Done():
 			return
 		default:
 		}
 		c.report("subscribe", err)
 		timer := time.NewTimer(time.Second)
 		select {
-		case <-c.done:
+		case <-c.workCtx.Done():
 			timer.Stop()
 			return
 		case <-timer.C:

@@ -43,7 +43,6 @@ type client struct {
 	mu         sync.Mutex
 	loads      map[string]*load
 	closed     bool
-	done       chan struct{}
 	watchDone  chan struct{}
 	closeOnce  sync.Once
 }
@@ -82,7 +81,7 @@ func New(rdb *redis.Client, options ...Option) Cache {
 	if !rdb.Options().ContextTimeoutEnabled {
 		cacheRedis = rdb.WithTimeout(timeout)
 	}
-	c := &client{rdb: cacheRedis, workCtx: workCtx, cancelWork: cancelWork, options: opts, mem: newLocal(), loads: make(map[string]*load), done: make(chan struct{})}
+	c := &client{rdb: cacheRedis, workCtx: workCtx, cancelWork: cancelWork, options: opts, mem: newLocal(), loads: make(map[string]*load)}
 	if opts.debugLog {
 		c.logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
@@ -102,7 +101,6 @@ func (c *client) Close() error {
 		c.mu.Lock()
 		c.closed = true
 		c.cancelWork()
-		close(c.done)
 		c.loads = make(map[string]*load)
 		c.mem.clear()
 		c.mu.Unlock()
@@ -117,7 +115,7 @@ func (c *client) runJanitor() {
 	defer t.Stop()
 	for {
 		select {
-		case <-c.done:
+		case <-c.workCtx.Done():
 			return
 		case now := <-t.C:
 			stats := c.mem.clean(now, c.metric.prefix, c.options.separator, c.metric.onMetric != nil)
@@ -182,7 +180,7 @@ func (c *client) GetObject(ctx context.Context, key string, dst any, ttl time.Du
 		return ErrInvalidTTL
 	}
 	select {
-	case <-c.done:
+	case <-c.workCtx.Done():
 		return errClosed
 	default:
 	}
@@ -204,7 +202,7 @@ func (c *client) GetObject(ctx context.Context, key string, dst any, ttl time.Du
 			return copyValue(got.value, dst)
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-c.done:
+		case <-c.workCtx.Done():
 			return errClosed
 		}
 	}

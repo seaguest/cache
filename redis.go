@@ -165,8 +165,14 @@ func (c *client) Delete(ctx context.Context, key string) (err error) {
 	defer c.invalidate(name)
 	delMetric := c.metric.start()
 	callerCtx := ctx
-	ctx, cancelClose := context.WithCancel(ctx)
-	stop := context.AfterFunc(c.workCtx, cancelClose)
+	var cancelClose context.CancelFunc
+	if deadline, ok := callerCtx.Deadline(); ok {
+		ctx, cancelClose = context.WithDeadline(c.workCtx, deadline)
+	} else {
+		ctx, cancelClose = context.WithCancel(c.workCtx)
+	}
+	ctx = callerValueContext{Context: ctx, caller: callerCtx}
+	stop := context.AfterFunc(callerCtx, cancelClose)
 	defer func() { stop(); cancelClose() }()
 	timed, cancel := context.WithTimeout(ctx, redisTimeout)
 	err = c.rdb.Del(timed, name, markerKey(name)).Err()
@@ -211,4 +217,9 @@ type callerValueContext struct {
 	caller context.Context
 }
 
-func (c callerValueContext) Value(key any) any { return c.caller.Value(key) }
+func (c callerValueContext) Value(key any) any {
+	if v := c.Context.Value(key); v != nil {
+		return v
+	}
+	return c.caller.Value(key)
+}

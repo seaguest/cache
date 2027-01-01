@@ -97,7 +97,7 @@ func (c *client) runLoad(key string, target reflect.Type, ttl time.Duration, loa
 	}()
 	existing, marker := c.prepareLoad(key, target, work)
 	select {
-	case <-c.done:
+	case <-c.workCtx.Done():
 		work.publish(nil, errClosed)
 		return
 	default:
@@ -114,7 +114,7 @@ func (c *client) runLoad(key string, target reflect.Type, ttl time.Duration, loa
 	}
 	work.publish(value, nil)
 	select {
-	case <-c.done:
+	case <-c.workCtx.Done():
 		return
 	default:
 	}
@@ -141,7 +141,7 @@ func (c *client) prepareLoad(key string, target reflect.Type, work *load) (*entr
 		return nil, ""
 	}
 	select {
-	case <-c.done:
+	case <-c.workCtx.Done():
 		return nil, ""
 	default:
 	}
@@ -267,7 +267,7 @@ func (c *client) waitLoad(ctx context.Context, key string, work *load, dst any, 
 		case <-work.ready:
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-c.done:
+		case <-c.workCtx.Done():
 			return errClosed
 		}
 		// A completed fresh value wins. A usable stale value wins over a load error.
@@ -296,7 +296,7 @@ func (c *client) waitLoad(ctx context.Context, key string, work *load, dst any, 
 		return copyValue(work.result.value, dst)
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-c.done:
+	case <-c.workCtx.Done():
 		return errClosed
 	}
 }
@@ -318,7 +318,7 @@ func (w *load) observeAsync(c *client, key string) {
 		return
 	}
 	select {
-	case <-c.done:
+	case <-c.workCtx.Done():
 		return
 	default:
 	}

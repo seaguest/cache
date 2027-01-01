@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,7 +14,6 @@ import (
 
 	"github.com/redis/go-redis/v9"
 	"google.golang.org/protobuf/types/known/structpb"
-	"strings"
 )
 
 type fakeValue struct {
@@ -152,7 +152,7 @@ func newTestClient() (*client, *fakeStore) {
 	opts.redisTTLFactor = 4
 	opts.allowStale = true
 	workCtx, cancelWork := context.WithCancel(context.Background())
-	c := &client{workCtx: workCtx, cancelWork: cancelWork, rdb: fakeClient(fakeConn{s}.DoContext), options: opts, mem: newLocal(), loads: map[string]*load{}, done: make(chan struct{})}
+	c := &client{workCtx: workCtx, cancelWork: cancelWork, rdb: fakeClient(fakeConn{s}.DoContext), options: opts, mem: newLocal(), loads: map[string]*load{}}
 	c.metric.prefix = "test:"
 	c.metric.separator = "#"
 	return c, s
