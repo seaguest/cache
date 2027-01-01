@@ -1247,11 +1247,12 @@ func TestCachedTypeMismatchPreservesDestination(t *testing.T) {
 	defer c.Close()
 	c.mem.set(c.namespacedKey("key"), &entry{value: "wrong type", freshUntil: time.Now().Add(time.Minute)})
 	dst := sample{Name: "unchanged"}
+	var loaded atomic.Bool
 	err := c.GetObject(context.Background(), "key", &dst, time.Minute, func() (any, error) {
-		t.Fatal("unexpected loader")
-		return nil, nil
+		loaded.Store(true)
+		return sample{Name: "loaded"}, nil
 	})
-	if err == nil || dst.Name != "unchanged" {
-		t.Fatalf("err=%v dst=%+v", err, dst)
+	if err == nil || dst.Name != "unchanged" || loaded.Load() {
+		t.Fatalf("err=%v dst=%+v loaded=%t", err, dst, loaded.Load())
 	}
 }
