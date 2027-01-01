@@ -310,7 +310,7 @@ func TestPublishedLoadExpiryAndFillMarker(t *testing.T) {
 	}{{"strict_freshness", 4, true}, {"default_retention", 1, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := integrationPool(t)
-			c, _ := newTestClient()
+			c, _ := newTestClient(t)
 			defer c.Close()
 			c.options.namespace = fmt.Sprintf("expired-%s-%d", tc.name, time.Now().UnixNano())
 			c.options.redisTTLFactor = tc.factor
@@ -384,7 +384,7 @@ func TestRedisConcurrentFillsFirstWriterWins(t *testing.T) {
 	p := integrationPool(t)
 	ns := fmt.Sprintf("racing-%d", time.Now().UnixNano())
 	makeClient := func() *client {
-		c, _ := newTestClient()
+		c, _ := newTestClient(t)
 		c.options.namespace = ns
 		c.rdb = p.WithTimeout(redisTimeout)
 		return c
@@ -619,5 +619,44 @@ func TestClientHookAndTimeoutOwnership(t *testing.T) {
 				t.Fatalf("enabled=%v hook calls=%d", enabled, calls.Load())
 			}
 		})
+	}
+}
+
+func TestCallerCancelDeleteWaitingForPool(t *testing.T) {
+	p := redis.NewClient(&redis.Options{Network: "unix", Addr: integrationSocket, PoolSize: 1, MaxActiveConns: 1, ContextTimeoutEnabled: true, MaxRetries: -1})
+	defer p.Close()
+	c := New(p, Namespace(fmt.Sprintf("close-wait-%d", time.Now().UnixNano())), OnError(func(context.Context, error) {})).(*client)
+	defer c.Close()
+	waitSubscribers(t, p, c.deleteChannel(), 1)
+	key := c.namespacedKey("k")
+	if err := p.Set(context.Background(), key, "preserved", time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	held := p.Conn()
+	if err := held.Ping(context.Background()).Err(); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { result <- c.Delete(ctx, "k") }()
+	deadline := time.Now().Add(time.Second)
+	for p.PoolStats().PendingRequests == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if p.PoolStats().PendingRequests == 0 {
+		held.Close()
+		c.Close()
+		t.Fatal("delete did not wait for pool")
+	}
+	cancel()
+	held.Close()
+	err := <-result
+	if err == nil {
+		t.Fatal("delete succeeded after cancellation")
+	}
+	value, err := p.Get(context.Background(), key).Result()
+	if err != nil || value != "preserved" {
+		t.Fatalf("value=%q err=%v", value, err)
 	}
 }

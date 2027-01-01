@@ -33,18 +33,20 @@ type Cache interface {
 }
 
 type client struct {
-	options    options
-	rdb        *redis.Client
-	workCtx    context.Context
-	cancelWork context.CancelFunc
-	mem        *local
-	metric     metrics
-	logger     *slog.Logger
-	mu         sync.Mutex
-	loads      map[string]*load
-	closed     bool
-	watchDone  chan struct{}
-	closeOnce  sync.Once
+	options       options
+	rdb           *redis.Client
+	workCtx       context.Context
+	cancelWork    context.CancelFunc
+	mem           *local
+	metric        metrics
+	logger        *slog.Logger
+	mu            sync.Mutex
+	loads         map[string]*load
+	deleteCancels map[uint64]context.CancelFunc
+	nextDelete    uint64
+	closed        bool
+	watchDone     chan struct{}
+	closeOnce     sync.Once
 }
 
 // New constructs a cache. The caller owns and closes rdb.
@@ -101,6 +103,9 @@ func (c *client) Close() error {
 		c.mu.Lock()
 		c.closed = true
 		c.cancelWork()
+		for _, cancel := range c.deleteCancels {
+			cancel()
+		}
 		c.loads = make(map[string]*load)
 		c.mem.clear()
 		c.mu.Unlock()

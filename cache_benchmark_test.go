@@ -28,7 +28,7 @@ func BenchmarkL1(b *testing.B) {
 				} else {
 					value = &benchSample{Name: "sample", Nested: map[string][]string{"value": {strings.Repeat("a", size)}}}
 				}
-				c, _ := newTestClient()
+				c, _ := newTestClient(b)
 				defer c.Close()
 				key := c.namespacedKey("item")
 				c.mem.set(key, &entry{value: value, size: size, freshUntil: time.Now().Add(time.Hour), serveUntil: time.Now().Add(time.Hour)})
@@ -54,7 +54,7 @@ func BenchmarkL1(b *testing.B) {
 
 // BenchmarkFault measures immediate Redis failure and source fallback.
 func BenchmarkFault(b *testing.B) {
-	c, s := newTestClient()
+	c, s := newTestClient(b)
 	defer c.Close()
 	s.fail = true
 	var loads atomic.Int64
@@ -79,7 +79,7 @@ func BenchmarkFault(b *testing.B) {
 
 // BenchmarkColdBatch measures one eight-caller cold burst per iteration.
 func BenchmarkColdBatch(b *testing.B) {
-	c, s := newTestClient()
+	c, s := newTestClient(b)
 	defer c.Close()
 	var loads atomic.Int64
 	var workers sync.WaitGroup
@@ -139,9 +139,9 @@ func (c timeoutConn) DoContext(ctx context.Context, _ string, _ ...any) (any, er
 
 // BenchmarkTimeout measures fallback after the fixed Redis command timeout.
 func BenchmarkTimeout(b *testing.B) {
-	c, s := newTestClient()
+	c, s := newTestClient(b)
 	defer c.Close()
-	c.rdb = fakeClient(timeoutConn{fakeConn{s}}.DoContext)
+	c.rdb = fakeClient(b, timeoutConn{fakeConn{s}}.DoContext)
 	var loads atomic.Int64
 	loader := func() (any, error) { loads.Add(1); return "value", nil }
 	b.ReportAllocs()
@@ -160,7 +160,7 @@ func BenchmarkTimeout(b *testing.B) {
 
 // BenchmarkL1Parallel measures strict concurrent local reads with metrics enabled.
 func BenchmarkL1Parallel(b *testing.B) {
-	c, _ := newTestClient()
+	c, _ := newTestClient(b)
 	defer c.Close()
 	c.metric.onMetric = func(string, string, string, int, time.Duration) {}
 	value := &benchSample{Name: "sample", Nested: map[string][]string{"value": {strings.Repeat("a", 1024)}}}

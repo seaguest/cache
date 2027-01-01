@@ -153,27 +153,28 @@ func (c *client) Delete(ctx context.Context, key string) (err error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	callerCtx := ctx
+	ctx, cancelDelete := context.WithCancel(ctx)
 	c.mu.Lock()
-	closed := c.closed
-	c.mu.Unlock()
-	if closed {
+	if c.closed {
+		c.mu.Unlock()
+		cancelDelete()
 		return errClosed
 	}
+	if c.deleteCancels == nil {
+		c.deleteCancels = make(map[uint64]context.CancelFunc)
+	}
+	id := c.nextDelete
+	c.nextDelete++
+	c.deleteCancels[id] = cancelDelete
+	c.mu.Unlock()
+	defer func() { c.mu.Lock(); delete(c.deleteCancels, id); c.mu.Unlock(); cancelDelete() }()
 	name := c.namespacedKey(key)
 	defer c.metric.finish(name, MetricTypeDeleteCache, &err, c.metric.start())
 	c.invalidate(name)
 	defer c.invalidate(name)
 	delMetric := c.metric.start()
-	callerCtx := ctx
-	var cancelClose context.CancelFunc
-	if deadline, ok := callerCtx.Deadline(); ok {
-		ctx, cancelClose = context.WithDeadline(c.workCtx, deadline)
-	} else {
-		ctx, cancelClose = context.WithCancel(c.workCtx)
-	}
-	ctx = callerValueContext{Context: ctx, caller: callerCtx}
-	stop := context.AfterFunc(callerCtx, cancelClose)
-	defer func() { stop(); cancelClose() }()
+
 	timed, cancel := context.WithTimeout(ctx, redisTimeout)
 	err = c.rdb.Del(timed, name, markerKey(name)).Err()
 	cancel()
@@ -209,17 +210,4 @@ func decodeRedisEntry(raw, rawTTL any, start time.Time, target reflect.Type) (*e
 		return nil, fmt.Errorf("cache: invalid Redis TTL %T", rawTTL)
 	}
 	return decodeEntry([]byte(body), ttl, start, target)
-}
-
-// callerValueContext retains request metadata while cache closure owns cancellation.
-type callerValueContext struct {
-	context.Context
-	caller context.Context
-}
-
-func (c callerValueContext) Value(key any) any {
-	if v := c.Context.Value(key); v != nil {
-		return v
-	}
-	return c.caller.Value(key)
 }
