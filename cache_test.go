@@ -31,13 +31,13 @@ type fakeStore struct {
 }
 type fakeConn struct{ s *fakeStore }
 
-func (c fakeConn) Close() error                                   { return nil }
-func (c fakeConn) Err() error                                     { return nil }
-func (c fakeConn) Do(string, ...interface{}) (interface{}, error) { panic("unexpected Do") }
-func (c fakeConn) Send(string, ...interface{}) error              { return nil }
-func (c fakeConn) Flush() error                                   { return nil }
-func (c fakeConn) Receive() (interface{}, error)                  { return nil, nil }
-func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...interface{}) (interface{}, error) {
+func (c fakeConn) Close() error                   { return nil }
+func (c fakeConn) Err() error                     { return nil }
+func (c fakeConn) Do(string, ...any) (any, error) { panic("unexpected Do") }
+func (c fakeConn) Send(string, ...any) error      { return nil }
+func (c fakeConn) Flush() error                   { return nil }
+func (c fakeConn) Receive() (any, error)          { return nil, nil }
+func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -272,7 +272,7 @@ func TestNullResetsDestination(t *testing.T) {
 	c, _ := newTestClient()
 	defer c.Close()
 	load := func() (any, error) { var s []string; return s, nil }
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if i == 2 {
 			c.mem.clear()
 		}
@@ -301,7 +301,7 @@ func TestInvalidTTLAndTarget(t *testing.T) {
 	}
 }
 
-func (c fakeConn) ReceiveContext(context.Context) (interface{}, error) { return nil, nil }
+func (c fakeConn) ReceiveContext(context.Context) (any, error) { return nil, nil }
 
 func TestStaleWaiterRespectsDeadlineAndErrorPrecedence(t *testing.T) {
 	c, _ := newTestClient()
@@ -426,7 +426,7 @@ func TestNilProtoPointerIsDistinctFromExplicitNull(t *testing.T) {
 	defer c.Close()
 	var nilMessage *structpb.Value
 	loader := func() (any, error) { return nilMessage, nil }
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		if i == 2 {
 			c.mem.clear()
 		}
@@ -595,7 +595,7 @@ func TestEntryDeadlineBoundaries(t *testing.T) {
 }
 func TestDecodeDeadlineAndZeroTTL(t *testing.T) {
 	now := time.Now()
-	target := reflect.TypeOf("")
+	target := reflect.TypeFor[string]()
 	raw := []byte(fmt.Sprintf(`{"object":"v","size":0,"expire_at":%d}`, now.Add(time.Minute).UnixMilli()))
 	e, err := decodeEntry(raw, 1000, now, target)
 	if err != nil {
@@ -798,7 +798,7 @@ func TestOutageRepeatedFreshnessWindows(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFill(c, "outage")
-	for cycle := 0; cycle < 3; cycle++ {
+	for range 3 {
 		e := c.mem.get(c.namespacedKey("outage"))
 		if e == nil {
 			t.Fatal("missing local entry")
@@ -808,7 +808,7 @@ func TestOutageRepeatedFreshnessWindows(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFill(c, "outage")
-		for j := 0; j < 50; j++ {
+		for range 50 {
 			if err := c.GetObject(context.Background(), "outage", &value, time.Minute, load); err != nil {
 				t.Fatal(err)
 			}
@@ -835,7 +835,7 @@ func TestLoaderPanicEndsFlightAndNextReadRecovers(t *testing.T) {
 
 type customValue struct{ Value string }
 
-func (v *customValue) DeepCopy() interface{} { return &customValue{Value: v.Value} }
+func (v *customValue) DeepCopy() any { return &customValue{Value: v.Value} }
 func TestCustomCopyAndEncodingFailure(t *testing.T) {
 	c, _ := newTestClient()
 	defer c.Close()
@@ -996,7 +996,7 @@ func TestConcurrentWaitersHaveIndependentSnapshots(t *testing.T) {
 	<-ctx.entered
 	close(release)
 	first, second := <-results, <-results
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if err := <-errs; err != nil {
 			t.Fatal(err)
 		}

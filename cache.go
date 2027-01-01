@@ -125,7 +125,7 @@ func (c *client) runJanitor() {
 
 func validTarget(dst any) (reflect.Type, error) {
 	v := reflect.ValueOf(dst)
-	if !v.IsValid() || v.Kind() != reflect.Ptr || v.IsNil() {
+	if !v.IsValid() || v.Kind() != reflect.Pointer || v.IsNil() {
 		return nil, errors.New("cache: dst must be a non-nil pointer")
 	}
 	return v.Elem().Type(), nil
@@ -152,7 +152,7 @@ func copyValue(src any, dst any) (err error) {
 			copied := reflect.ValueOf(proto.Clone(pm))
 			if copied.Type().AssignableTo(t) {
 				tmp.Elem().Set(copied)
-			} else if copied.Kind() == reflect.Ptr && copied.Elem().Type().AssignableTo(t) {
+			} else if copied.Kind() == reflect.Pointer && copied.Elem().Type().AssignableTo(t) {
 				tmp.Elem().Set(copied.Elem())
 			} else {
 				return fmt.Errorf("cache: cannot assign %v to %v", copied.Type(), t)

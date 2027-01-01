@@ -21,6 +21,8 @@ local value = redis.call('GET', KEYS[1])
 return {value, redis.call('PTTL', KEYS[1])}
 `
 
+// Claim a shared marker and recheck the value atomically before loading.
+// Deleting even an absent data key also removes this marker, fencing old fills.
 const redisClaimScript = `
 redis.call('SET', KEYS[2], ARGV[1], 'NX', 'EX', ARGV[2])
 local marker = redis.call('GET', KEYS[2])
@@ -28,6 +30,7 @@ local value = redis.call('GET', KEYS[1])
 return {marker, value, redis.call('PTTL', KEYS[1])}
 `
 
+// Only the first still-fresh result may consume the marker and fill Redis.
 const redisFillScript = `
 if redis.call('GET', KEYS[2]) ~= ARGV[1] then
     return 0

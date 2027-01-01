@@ -118,7 +118,7 @@ func BenchmarkColdBatch(b *testing.B) {
 		}
 		close(release)
 		workers.Wait()
-		for j := 0; j < 8; j++ {
+		for range 8 {
 			if err := <-failures; err != nil {
 				b.Fatal(err)
 			}
@@ -135,7 +135,7 @@ func BenchmarkColdBatch(b *testing.B) {
 
 type timeoutConn struct{ fakeConn }
 
-func (c timeoutConn) DoContext(ctx context.Context, _ string, _ ...interface{}) (interface{}, error) {
+func (c timeoutConn) DoContext(ctx context.Context, _ string, _ ...any) (any, error) {
 	<-ctx.Done()
 	return nil, ctx.Err()
 }

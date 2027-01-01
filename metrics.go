@@ -35,9 +35,9 @@ type Metrics struct {
 }
 
 // Observe used for histogram metrics
-func (m Metrics) Observe() func(string, interface{}, *error) {
+func (m Metrics) Observe() func(string, any, *error) {
 	start := time.Now()
-	return func(namespacedKey string, metricType interface{}, err *error) {
+	return func(namespacedKey string, metricType any, err *error) {
 		if m.onMetric == nil {
 			return
 		}

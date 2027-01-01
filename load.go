@@ -16,7 +16,7 @@ import (
 type load struct {
 	asyncOnce   sync.Once
 	async       atomic.Bool
-	asyncMetric func(string, interface{}, *error)
+	asyncMetric func(string, any, *error)
 	staleReady  chan struct{}
 	ready       chan struct{}
 	done        chan struct{}
@@ -219,7 +219,7 @@ func snapshotValue(value any) (snapshot any, err error) {
 		return nil, nil
 	}
 	v := reflect.ValueOf(value)
-	if m, ok := value.(proto.Message); ok && v.Kind() == reflect.Ptr && !v.IsNil() {
+	if m, ok := value.(proto.Message); ok && v.Kind() == reflect.Pointer && !v.IsNil() {
 		return proto.Clone(m), nil
 	}
 	if v.Kind() == reflect.Struct {
@@ -240,12 +240,12 @@ func validateValue(src any, target reflect.Type) error {
 	if value.Type().AssignableTo(target) {
 		return nil
 	}
-	if value.Kind() == reflect.Ptr && target.Kind() != reflect.Ptr {
+	if value.Kind() == reflect.Pointer && target.Kind() != reflect.Pointer {
 		if value.IsNil() {
 			return nil
 		}
 		value = value.Elem()
-	} else if value.Kind() != reflect.Ptr && target.Kind() == reflect.Ptr {
+	} else if value.Kind() != reflect.Pointer && target.Kind() == reflect.Pointer {
 		if reflect.PointerTo(value.Type()).AssignableTo(target) {
 			return nil
 		}

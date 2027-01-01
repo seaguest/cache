@@ -13,12 +13,12 @@ import (
 
 // Item is the v1 Redis wire envelope.
 type Item struct {
-	Object   interface{} `json:"object"`    // object
-	Size     int         `json:"size"`      // Legacy metadata; may be zero.
-	ExpireAt int64       `json:"expire_at"` // data expiration timestamp. in milliseconds.
+	Object   any   `json:"object"`    // object
+	Size     int   `json:"size"`      // Legacy metadata; may be zero.
+	ExpireAt int64 `json:"expire_at"` // data expiration timestamp. in milliseconds.
 }
 
-func newItem(v interface{}, ttl time.Duration) *Item {
+func newItem(v any, ttl time.Duration) *Item {
 	var expiredAt int64
 	if ttl > 0 {
 		expiredAt = time.Now().Add(ttl).UnixMilli()
@@ -111,14 +111,14 @@ func nilValue(value any) bool {
 	}
 	v := reflect.ValueOf(value)
 	switch v.Kind() {
-	case reflect.Ptr, reflect.Map, reflect.Slice, reflect.Interface:
+	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface:
 		return v.IsNil()
 	}
 	return false
 }
 
 func protoNullTarget(target reflect.Type) bool {
-	if target.Kind() == reflect.Ptr {
+	if target.Kind() == reflect.Pointer {
 		target = target.Elem()
 	}
 	msg, ok := reflect.New(target).Interface().(proto.Message)
@@ -144,7 +144,7 @@ func decodeEntry(body []byte, pttl int64, start time.Time, target reflect.Type) 
 		if err := protojson.Unmarshal(raw.Object, msg); err != nil && string(raw.Object) != "null" {
 			return nil, err
 		}
-	} else if target.Kind() == reflect.Ptr {
+	} else if target.Kind() == reflect.Pointer {
 		fresh := reflect.New(target.Elem())
 		if msg, ok := fresh.Interface().(proto.Message); ok {
 			if err := protojson.Unmarshal(raw.Object, msg); err == nil {
