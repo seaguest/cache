@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+ "strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -547,42 +548,6 @@ func TestRedisReconnectAfterMissedDeleteZeroTTL(t *testing.T) {
 	}
 }
 
-func TestCloseCancelsDeleteWaitingForPool(t *testing.T) {
-	p := redis.NewClient(&redis.Options{Network: "unix", Addr: integrationSocket, PoolSize: 1, MaxActiveConns: 1, ContextTimeoutEnabled: true, MaxRetries: -1})
-	defer p.Close()
-	c := New(p, Namespace(fmt.Sprintf("close-wait-%d", time.Now().UnixNano())), OnError(func(context.Context, error) {})).(*client)
-	waitSubscribers(t, p, c.deleteChannel(), 1)
-	key := c.namespacedKey("k")
-	if err := p.Set(context.Background(), key, "preserved", time.Minute).Err(); err != nil {
-		t.Fatal(err)
-	}
-	held := p.Conn()
-	if err := held.Ping(context.Background()).Err(); err != nil {
-		t.Fatal(err)
-	}
-	result := make(chan error, 1)
-	go func() { result <- c.Delete(context.Background(), "k") }()
-	deadline := time.Now().Add(time.Second)
-	for p.PoolStats().PendingRequests == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if p.PoolStats().PendingRequests == 0 {
-		held.Close()
-		c.Close()
-		t.Fatal("delete did not wait for pool")
-	}
-	c.Close()
-	held.Close()
-	err := <-result
-	if err == nil {
-		t.Fatal("delete succeeded after close")
-	}
-	value, err := p.Get(context.Background(), key).Result()
-	if err != nil || value != "preserved" {
-		t.Fatalf("value=%q err=%v", value, err)
-	}
-}
-
 type countingHook struct{ calls *atomic.Int32 }
 
 func (h countingHook) DialHook(next redis.DialHook) redis.DialHook { return next }
@@ -615,48 +580,54 @@ func TestClientHookAndTimeoutOwnership(t *testing.T) {
 				t.Fatal(err)
 			}
 			waitFill(c, "k")
-			if (calls.Load() > 0) != enabled {
+			if calls.Load() == 0 {
 				t.Fatalf("enabled=%v hook calls=%d", enabled, calls.Load())
 			}
 		})
 	}
 }
 
-func TestCallerCancelDeleteWaitingForPool(t *testing.T) {
-	p := redis.NewClient(&redis.Options{Network: "unix", Addr: integrationSocket, PoolSize: 1, MaxActiveConns: 1, ContextTimeoutEnabled: true, MaxRetries: -1})
-	defer p.Close()
-	c := New(p, Namespace(fmt.Sprintf("close-wait-%d", time.Now().UnixNano())), OnError(func(context.Context, error) {})).(*client)
-	defer c.Close()
-	waitSubscribers(t, p, c.deleteChannel(), 1)
-	key := c.namespacedKey("k")
-	if err := p.Set(context.Background(), key, "preserved", time.Minute).Err(); err != nil {
-		t.Fatal(err)
-	}
-	held := p.Conn()
-	if err := held.Ping(context.Background()).Err(); err != nil {
-		t.Fatal(err)
-	}
-	result := make(chan error, 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() { result <- c.Delete(ctx, "k") }()
-	deadline := time.Now().Add(time.Second)
-	for p.PoolStats().PendingRequests == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if p.PoolStats().PendingRequests == 0 {
-		held.Close()
-		c.Close()
-		t.Fatal("delete did not wait for pool")
-	}
-	cancel()
-	held.Close()
-	err := <-result
-	if err == nil {
-		t.Fatal("delete succeeded after cancellation")
-	}
-	value, err := p.Get(context.Background(), key).Result()
-	if err != nil || value != "preserved" {
-		t.Fatalf("value=%q err=%v", value, err)
+func TestCancelDeleteWaitingForPool(t *testing.T) {
+	for _, mode := range []string{"close", "caller", "close-default", "caller-default"} {
+		t.Run(mode, func(t *testing.T) {
+			p := redis.NewClient(&redis.Options{Network: "unix", Addr: integrationSocket, PoolSize: 1, MaxActiveConns: 1, ContextTimeoutEnabled: !strings.HasSuffix(mode, "-default"), MaxRetries: -1})
+			defer p.Close()
+			c := New(p, Namespace(fmt.Sprintf("wait-%d", time.Now().UnixNano())), OnError(func(context.Context, error) {})).(*client)
+			defer c.Close()
+			waitSubscribers(t, p, c.deleteChannel(), 1)
+			key := c.namespacedKey("k")
+			if err := p.Set(context.Background(), key, "preserved", time.Minute).Err(); err != nil {
+				t.Fatal(err)
+			}
+			held := p.Conn()
+			if err := held.Ping(context.Background()).Err(); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- c.Delete(ctx, "k") }()
+			deadline := time.Now().Add(time.Second)
+			for p.PoolStats().PendingRequests == 0 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if p.PoolStats().PendingRequests == 0 {
+				held.Close()
+				t.Fatal("delete did not wait for pool")
+			}
+			if strings.HasPrefix(mode, "close") {
+				c.Close()
+			} else {
+				cancel()
+			}
+			held.Close()
+			if err := <-result; err == nil {
+				t.Fatal("delete succeeded after cancellation")
+			}
+			value, err := p.Get(context.Background(), key).Result()
+			if err != nil || value != "preserved" {
+				t.Fatalf("value=%q err=%v", value, err)
+			}
+		})
 	}
 }

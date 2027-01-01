@@ -153,8 +153,7 @@ func (c *client) Delete(ctx context.Context, key string) (err error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	callerCtx := ctx
-	ctx, cancelDelete := context.WithCancel(ctx)
+	deleteCtx, cancelDelete := context.WithCancel(ctx)
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -168,25 +167,30 @@ func (c *client) Delete(ctx context.Context, key string) (err error) {
 	c.nextDelete++
 	c.deleteCancels[id] = cancelDelete
 	c.mu.Unlock()
-	defer func() { c.mu.Lock(); delete(c.deleteCancels, id); c.mu.Unlock(); cancelDelete() }()
+	defer func() {
+		c.mu.Lock()
+		delete(c.deleteCancels, id)
+		c.mu.Unlock()
+		cancelDelete()
+	}()
 	name := c.namespacedKey(key)
 	defer c.metric.finish(name, MetricTypeDeleteCache, &err, c.metric.start())
 	c.invalidate(name)
 	defer c.invalidate(name)
 	delMetric := c.metric.start()
 
-	timed, cancel := context.WithTimeout(ctx, redisTimeout)
+	timed, cancel := context.WithTimeout(deleteCtx, redisTimeout)
 	err = c.rdb.Del(timed, name, markerKey(name)).Err()
 	cancel()
 	c.metric.finish(name, MetricTypeDeleteRedis, &err, delMetric)
 	if err != nil {
 		return err
 	}
-	timed, cancel = context.WithTimeout(ctx, redisTimeout)
+	timed, cancel = context.WithTimeout(deleteCtx, redisTimeout)
 	err = c.rdb.Publish(timed, c.deleteChannel(), name).Err()
 	cancel()
 	if err != nil && c.options.onError != nil {
-		c.options.onError(callerCtx, err)
+		c.options.onError(ctx, err)
 	}
 	return err
 }

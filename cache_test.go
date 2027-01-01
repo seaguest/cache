@@ -46,6 +46,10 @@ func (h fakeHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 		switch c := cmd.(type) {
 		case *redis.Cmd:
 			c.SetVal(value)
+		case *redis.StatusCmd:
+			if value != nil {
+				c.SetVal(value.(string))
+			}
 		case *redis.IntCmd:
 			if value != nil {
 				c.SetVal(value.(int64))
@@ -88,6 +92,8 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, 
 		return string(v.data), d.Milliseconds()
 	}
 	switch cmd {
+	case "PING":
+		return "PONG", nil
 	case "DEL":
 		var n int64
 		for _, x := range args {
@@ -1317,6 +1323,9 @@ func TestDeleteSeparateBudgetsAndCallerDeadline(t *testing.T) {
 			defer c.Close()
 			var calls atomic.Int32
 			c.rdb = fakeClient(t, func(ctx context.Context, cmd string, args ...any) (any, error) {
+				if cmd == "PING" {
+					return "PONG", nil
+				}
 				calls.Add(1)
 				timer := time.NewTimer(70 * time.Millisecond)
 				defer timer.Stop()
