@@ -159,7 +159,7 @@ func newTestClient(tb testing.TB) (*client, *fakeStore) {
 	opts.redisTTLFactor = 4
 	opts.allowStale = true
 	workCtx, cancelWork := context.WithCancel(context.Background())
-	c := &client{workCtx: workCtx, cancelWork: cancelWork, rdb: fakeClient(tb, fakeConn{s}.DoContext), options: opts, mem: newLocal(), loads: map[string]*load{}}
+	c := &client{workCtx: workCtx, cancelWork: cancelWork, rdb: fakeClient(tb, fakeConn{s}.DoContext), options: opts, mem: newLocal(), loads: map[string]*load{}, loadHandoff: make(chan loadRequest)}
 	c.metric.prefix = "test:"
 	c.metric.separator = "#"
 	return c, s

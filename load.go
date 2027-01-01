@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime/pprof"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -94,6 +95,8 @@ func (c *client) install(key string, w *load, e *entry) {
 }
 
 func (c *client) runLoads(request loadRequest) {
+	// Shared loads must not inherit the first caller's profiling labels.
+	pprof.SetGoroutineLabels(c.workCtx)
 	for {
 		c.runLoad(request.key, request.target, request.ttl, request.loader, request.work)
 		request = loadRequest{} // Drop the previous loader and result before going idle.
