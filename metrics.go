@@ -15,7 +15,6 @@ const (
 	MetricTypeGetCache        = "get_cache"
 	MetricTypeLoad            = "load"
 	MetricTypeAsyncLoad       = "async_load"
-	MetricTypeSetCache        = "set_cache"
 	MetricTypeSetMem          = "set_mem"
 	MetricTypeSetRedis        = "set_redis"
 	MetricTypeDeleteCache     = "del_cache"
@@ -25,7 +24,7 @@ const (
 	MetricTypeMemUsage        = "mem_usage"
 )
 
-type Metrics struct {
+type metrics struct {
 	// keys are namespacedKey, need trim namespace
 	namespace string
 
@@ -34,35 +33,19 @@ type Metrics struct {
 	onMetric func(key, objectType string, metricType string, count int, elapsedTime time.Duration)
 }
 
-// Observe used for histogram metrics
-func (m Metrics) Observe() func(string, any, *error) {
+func (m metrics) observe() func(string, string, *error) {
 	start := time.Now()
-	return func(namespacedKey string, metricType any, err *error) {
-		if m.onMetric == nil {
-			return
-		}
-		// ignore metric for error case
-		if err != nil && *err != nil {
-			return
-		}
-
-		var metric string
-		switch v := metricType.(type) {
-		case *string:
-			metric = *v
-		case string:
-			metric = v
-		default:
+	return func(namespacedKey, metric string, err *error) {
+		if m.onMetric == nil || (err != nil && *err != nil) {
 			return
 		}
 		key := strings.TrimPrefix(namespacedKey, m.namespace+":")
-		objectType := strings.Split(key, m.separator)[0]
+		objectType := strings.SplitN(key, m.separator, 2)[0]
 		m.onMetric(key, objectType, metric, 0, time.Since(start))
 	}
 }
 
-// Set used for gauge metrics, counts and memory usage metrics
-func (m Metrics) Set(objectType, metric string, count int) {
+func (m metrics) set(objectType, metric string, count int) {
 	if m.onMetric == nil {
 		return
 	}

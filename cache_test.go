@@ -124,10 +124,10 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, 
 func newTestClient() (*client, *fakeStore) {
 	s := &fakeStore{data: map[string]fakeValue{}}
 	opts := newOptions(GetConn(func() redis.Conn { return fakeConn{s} }), OnError(func(context.Context, error) {}))
-	opts.Namespace = "test"
-	opts.Separator = "#"
-	opts.RedisTTLFactor = 4
-	opts.GetPolicy = GetPolicyReturnExpired
+	opts.namespace = "test"
+	opts.separator = "#"
+	opts.redisTTLFactor = 4
+	opts.allowStale = true
 	c := &client{options: opts, mem: newLocal(), loads: map[string]*load{}, done: make(chan struct{})}
 	c.metric.namespace = "test"
 	c.metric.separator = "#"
@@ -292,7 +292,7 @@ func TestInvalidTTLAndTarget(t *testing.T) {
 	load := func() (any, error) { return "value", nil }
 	var out string
 	for _, ttl := range []time.Duration{-time.Second, time.Millisecond} {
-		if !errors.Is(c.GetObject(context.Background(), "k", &out, ttl, load), ErrIllegalTTL) {
+		if !errors.Is(c.GetObject(context.Background(), "k", &out, ttl, load), ErrInvalidTTL) {
 			t.Fatal(ttl)
 		}
 	}
@@ -352,11 +352,11 @@ func TestFillDeadlineIncludesConnectionWait(t *testing.T) {
 	key := c.namespacedKey("deadline")
 	s.data[markerKey(key)] = fakeValue{data: []byte("id"), expires: time.Now().Add(time.Hour)}
 	entered, release := make(chan struct{}), make(chan struct{})
-	c.options.GetConn = func() redis.Conn { close(entered); <-release; return fakeConn{s} }
+	c.options.getConn = func() redis.Conn { close(entered); <-release; return fakeConn{s} }
 	deadline := time.Now().Add(50 * time.Millisecond)
 	result := make(chan error, 1)
 	go func() {
-		_, err := c.fillRedis(key, "id", []byte(`{"object":"old","expire_at":1}`), deadline, deadline)
+		_, err := c.fillRedis(key, "id", []byte(`{"value":"old","fresh_until":1}`), deadline, deadline)
 		result <- err
 	}()
 	<-entered
@@ -376,7 +376,7 @@ func TestFillDeadlineIncludesConnectionWait(t *testing.T) {
 func TestDeleteCanceledOrClosedDoesNotAcquire(t *testing.T) {
 	c, _ := newTestClient()
 	var gets atomic.Int32
-	c.options.GetConn = func() redis.Conn { gets.Add(1); return nil }
+	c.options.getConn = func() redis.Conn { gets.Add(1); return nil }
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if !errors.Is(c.Delete(ctx, "x"), context.Canceled) {
@@ -413,14 +413,6 @@ func TestProtoExplicitNullPointerOnRedis(t *testing.T) {
 		t.Fatalf("expected explicit null, got %v", second)
 	}
 }
-func TestProtoNullWireShapes(t *testing.T) {
-	var n *structpb.Value
-	for _, v := range []any{n, structpb.NewNullValue(), nil} {
-		b, e := json.Marshal(newItem(v, time.Minute))
-		t.Logf("%T %s err=%v", v, b, e)
-	}
-}
-
 func TestNilProtoPointerIsDistinctFromExplicitNull(t *testing.T) {
 	c, s := newTestClient()
 	defer c.Close()
@@ -446,11 +438,11 @@ func TestNilProtoPointerIsDistinctFromExplicitNull(t *testing.T) {
 	if err := json.Unmarshal(raw, &item); err != nil {
 		t.Fatal(err)
 	}
-	if item["value_nil"] != true {
+	if item["nil"] != true {
 		t.Fatalf("no nil discriminator: %s", raw)
 	}
 }
-func TestOrdinaryNilDoesNotAddDiscriminator(t *testing.T) {
+func TestOrdinaryNilUsesDiscriminator(t *testing.T) {
 	c, s := newTestClient()
 	defer c.Close()
 	var dst []string
@@ -465,8 +457,8 @@ func TestOrdinaryNilDoesNotAddDiscriminator(t *testing.T) {
 	if err := json.Unmarshal(raw, &item); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := item["value_nil"]; ok {
-		t.Fatalf("unexpected discriminator: %s", raw)
+	if item["nil"] != true {
+		t.Fatalf("missing nil discriminator: %s", raw)
 	}
 }
 
@@ -474,7 +466,7 @@ func TestMixedPoliciesShareRefresh(t *testing.T) {
 	c, s := newTestClient()
 	defer c.Close()
 	key := c.namespacedKey("mixed")
-	s.data[key] = fakeValue{data: []byte(fmt.Sprintf(`{"object":"old","size":0,"expire_at":%d}`, time.Now().Add(-time.Second).UnixMilli())), expires: time.Now().Add(time.Minute)}
+	s.data[key] = fakeValue{data: []byte(fmt.Sprintf(`{"value":"old","fresh_until":%d}`, time.Now().Add(-time.Second).UnixMilli())), expires: time.Now().Add(time.Minute)}
 	started, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	loader := func() (any, error) { calls.Add(1); close(started); <-release; return "new", nil }
@@ -482,7 +474,7 @@ func TestMixedPoliciesShareRefresh(t *testing.T) {
 	failure := make(chan error, 1)
 	go func() {
 		var v string
-		err := c.GetObject(context.Background(), "mixed", &v, time.Minute, loader, GetPolicy(GetPolicyReloadOnExpiry))
+		err := c.GetObject(context.Background(), "mixed", &v, time.Minute, loader, AllowStale(false))
 		strict <- v
 		failure <- err
 	}()
@@ -533,8 +525,10 @@ func TestInvalidRecordAndTypeMismatch(t *testing.T) {
 		replace bool
 	}{
 		{"malformed", []byte("not-json"), true},
-		{"malformed-expiry", []byte(`{"object":42,"expire_at":"broken"}`), true},
-		{"incompatible", []byte(fmt.Sprintf(`{"object":{"Name":"other"},"size":0,"expire_at":%d}`, time.Now().Add(time.Minute).UnixMilli())), false},
+		{"missing-value", []byte(`{"fresh_until":0}`), true},
+		{"invalid-nil", []byte(`{"value":42,"fresh_until":0,"nil":true}`), true},
+		{"malformed-expiry", []byte(`{"value":42,"fresh_until":"broken"}`), true},
+		{"incompatible", []byte(fmt.Sprintf(`{"value":{"Name":"other"},"fresh_until":%d}`, time.Now().Add(time.Minute).UnixMilli())), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, s := newTestClient()
@@ -596,7 +590,7 @@ func TestEntryDeadlineBoundaries(t *testing.T) {
 func TestDecodeDeadlineAndZeroTTL(t *testing.T) {
 	now := time.Now()
 	target := reflect.TypeFor[string]()
-	raw := []byte(fmt.Sprintf(`{"object":"v","size":0,"expire_at":%d}`, now.Add(time.Minute).UnixMilli()))
+	raw := []byte(fmt.Sprintf(`{"value":"v","fresh_until":%d}`, now.Add(time.Minute).UnixMilli()))
 	e, err := decodeEntry(raw, 1000, now, target)
 	if err != nil {
 		t.Fatal(err)
@@ -604,7 +598,7 @@ func TestDecodeDeadlineAndZeroTTL(t *testing.T) {
 	if !e.serveUntil.Equal(now.Add(time.Second)) || e.freshUntil.After(e.serveUntil) {
 		t.Fatalf("fresh=%v serve=%v", e.freshUntil, e.serveUntil)
 	}
-	zero := []byte(`{"object":"v","size":0,"expire_at":0}`)
+	zero := []byte(`{"value":"v","fresh_until":0}`)
 	e, err = decodeEntry(zero, -1, now, target)
 	if err != nil || !e.freshUntil.Equal(now.Add(time.Minute)) || !e.serveUntil.Equal(e.freshUntil) {
 		t.Fatalf("zero=%+v err=%v", e, err)
@@ -677,7 +671,7 @@ func TestMixedPoliciesDefaultFirst(t *testing.T) {
 	c, s := newTestClient()
 	defer c.Close()
 	key := c.namespacedKey("mixed-default")
-	s.data[key] = fakeValue{data: []byte(fmt.Sprintf(`{"object":"old","size":0,"expire_at":%d}`, time.Now().Add(-time.Second).UnixMilli())), expires: time.Now().Add(time.Minute)}
+	s.data[key] = fakeValue{data: []byte(fmt.Sprintf(`{"value":"old","fresh_until":%d}`, time.Now().Add(-time.Second).UnixMilli())), expires: time.Now().Add(time.Minute)}
 	started, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	loader := func() (any, error) { calls.Add(1); close(started); <-release; return "new", nil }
@@ -691,7 +685,7 @@ func TestMixedPoliciesDefaultFirst(t *testing.T) {
 	waitCtx := &signalingContext{Context: context.Background(), entered: make(chan struct{})}
 	go func() {
 		var value string
-		err := c.GetObject(waitCtx, "mixed-default", &value, time.Minute, loader, GetPolicy(GetPolicyReloadOnExpiry))
+		err := c.GetObject(waitCtx, "mixed-default", &value, time.Minute, loader, AllowStale(false))
 		strict <- value
 		failure <- err
 	}()
@@ -720,7 +714,7 @@ func TestRedisFailureAndWriteFailureRemainAvailable(t *testing.T) {
 		defer c.Close()
 		s.fail = true
 		var reports atomic.Int32
-		c.options.OnError = func(context.Context, error) { reports.Add(1) }
+		c.options.onError = func(context.Context, error) { reports.Add(1) }
 		var dst string
 		if err := c.GetObject(context.Background(), "k", &dst, time.Minute, func() (any, error) { return "value", nil }); err != nil || dst != "value" {
 			t.Fatal(dst, err)
@@ -741,7 +735,7 @@ func TestRedisFailureAndWriteFailureRemainAvailable(t *testing.T) {
 		defer c.Close()
 		s.failSet = true
 		var reports atomic.Int32
-		c.options.OnError = func(context.Context, error) { reports.Add(1) }
+		c.options.onError = func(context.Context, error) { reports.Add(1) }
 		var dst string
 		if err := c.GetObject(context.Background(), "k", &dst, time.Minute, func() (any, error) { return "value", nil }); err != nil || dst != "value" {
 			t.Fatal(dst, err)
@@ -751,40 +745,6 @@ func TestRedisFailureAndWriteFailureRemainAvailable(t *testing.T) {
 			t.Fatalf("reports=%d local=%v", reports.Load(), c.mem.get(c.namespacedKey("k")))
 		}
 	})
-}
-
-func TestLegacyProtoNullAndV1Reader(t *testing.T) {
-	c, s := newTestClient()
-	defer c.Close()
-	key := c.namespacedKey("legacy-null")
-	s.data[key] = fakeValue{data: []byte(fmt.Sprintf(`{"object":null,"size":0,"expire_at":%d}`, time.Now().Add(time.Minute).UnixMilli())), expires: time.Now().Add(4 * time.Minute)}
-	var got *structpb.Value
-	if err := c.GetObject(context.Background(), "legacy-null", &got, time.Minute, func() (any, error) { return nil, errors.New("unexpected") }); err != nil {
-		t.Fatal(err)
-	}
-	if got == nil {
-		t.Fatal("legacy explicit null lost")
-	}
-	if _, ok := got.Kind.(*structpb.Value_NullValue); !ok {
-		t.Fatalf("legacy value: %v", got)
-	}
-	var none *structpb.Value
-	var dst *structpb.Value
-	if err := c.GetObject(context.Background(), "new-nil", &dst, time.Minute, func() (any, error) { return none, nil }); err != nil {
-		t.Fatal(err)
-	}
-	waitFill(c, "new-nil")
-	s.mu.Lock()
-	body := append([]byte(nil), s.data[c.namespacedKey("new-nil")].data...)
-	s.mu.Unlock()
-	// v1's Item.UnmarshalJSON ignores the additional envelope field.
-	legacy := &Item{Object: &structpb.Value{}}
-	if err := json.Unmarshal(body, legacy); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := legacy.Object.(*structpb.Value).Kind.(*structpb.Value_NullValue); !ok {
-		t.Fatalf("v1-compatible null: %v", legacy.Object)
-	}
 }
 
 func TestOutageRepeatedFreshnessWindows(t *testing.T) {
@@ -863,7 +823,7 @@ func TestLocalStaleRefreshesFromFreshRedis(t *testing.T) {
 	defer c.Close()
 	key := c.namespacedKey("item")
 	c.mem.set(key, &entry{value: "old", size: 3, freshUntil: time.Now().Add(-time.Second), serveUntil: time.Now().Add(time.Minute)})
-	s.data[key] = fakeValue{data: []byte(fmt.Sprintf(`{"object":"new","size":0,"expire_at":%d}`, time.Now().Add(time.Minute).UnixMilli())), expires: time.Now().Add(4 * time.Minute)}
+	s.data[key] = fakeValue{data: []byte(fmt.Sprintf(`{"value":"new","fresh_until":%d}`, time.Now().Add(time.Minute).UnixMilli())), expires: time.Now().Add(4 * time.Minute)}
 	var calls atomic.Int32
 	load := func() (any, error) { calls.Add(1); return "unexpected", nil }
 	var value string
@@ -900,7 +860,7 @@ func TestZeroTTLRechecksRedisAndFactorOne(t *testing.T) {
 	if after != before+1 || loads.Load() != 1 {
 		t.Fatalf("redis reads=%d source calls=%d", after-before, loads.Load())
 	}
-	c.options.RedisTTLFactor = 1
+	c.options.redisTTLFactor = 1
 	if err := c.GetObject(context.Background(), "factor-one", &dst, time.Minute, load); err != nil {
 		t.Fatal(err)
 	}
@@ -923,7 +883,7 @@ func TestDeleteFailurePreservesResultBoundary(t *testing.T) {
 			s.failPublish = publishFailure
 			ctx := context.WithValue(context.Background(), struct{}{}, "request")
 			var reports int
-			c.options.OnError = func(got context.Context, err error) {
+			c.options.onError = func(got context.Context, err error) {
 				if got != ctx || err == nil {
 					t.Errorf("wrong callback: %v %v", got, err)
 				}
@@ -950,7 +910,7 @@ func TestDeleteFailurePreservesResultBoundary(t *testing.T) {
 func TestCloseWhileConnectionAcquisitionBlocked(t *testing.T) {
 	c, s := newTestClient()
 	entered, release := make(chan struct{}), make(chan struct{})
-	c.options.GetConn = func() redis.Conn { close(entered); <-release; return fakeConn{s} }
+	c.options.getConn = func() redis.Conn { close(entered); <-release; return fakeConn{s} }
 	result := make(chan error, 1)
 	go func() {
 		var dst string
@@ -1186,5 +1146,48 @@ func TestMetricsReflectActualCacheOperations(t *testing.T) {
 		if counts[metric] != want {
 			t.Errorf("%s=%d want=%d", metric, counts[metric], want)
 		}
+	}
+}
+
+func TestAllowStalePerReadOverridesClient(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		client, read bool
+	}{{"strict-read", true, false}, {"stale-read", false, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newTestClient()
+			defer c.Close()
+			c.options.allowStale = tc.client
+			c.mem.set(c.namespacedKey("key"), &entry{value: "stale", size: 5, freshUntil: time.Now().Add(-time.Minute), serveUntil: time.Now().Add(time.Minute)})
+			started, release := make(chan struct{}), make(chan struct{})
+			result := make(chan string, 1)
+			go func() {
+				var value string
+				err := c.GetObject(context.Background(), "key", &value, time.Minute, func() (any, error) { close(started); <-release; return "fresh", nil }, AllowStale(tc.read))
+				if err != nil {
+					result <- "error: " + err.Error()
+					return
+				}
+				result <- value
+			}()
+			<-started
+			if tc.read {
+				if got := <-result; got != "stale" {
+					t.Fatalf("got %q", got)
+				}
+				close(release)
+			} else {
+				select {
+				case got := <-result:
+					t.Fatalf("strict returned early: %q", got)
+				default:
+				}
+				close(release)
+				if got := <-result; got != "fresh" {
+					t.Fatalf("got %q", got)
+				}
+			}
+			waitFill(c, "key")
+		})
 	}
 }

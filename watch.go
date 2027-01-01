@@ -15,7 +15,7 @@ func (c *client) watchInvalidations() {
 			return
 		default:
 		}
-		conn := c.options.GetConn()
+		conn := c.options.getConn()
 		if conn == nil {
 			c.report("acquire subscription", errors.New("nil Redis connection"))
 			if !c.waitReconnect() {

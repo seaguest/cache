@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -16,8 +15,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// ErrIllegalTTL indicates a negative, fractional-second, or overflowing TTL.
-var ErrIllegalTTL = errors.New("illegal ttl, must be non-negative whole seconds")
+// ErrInvalidTTL indicates a negative, fractional-second, or overflowing TTL.
+var ErrInvalidTTL = errors.New("invalid ttl, must be non-negative whole seconds")
 var errClosed = errors.New("cache: closed")
 
 const defaultNamespace = "default"
@@ -28,12 +27,14 @@ type Cache interface {
 	GetObject(ctx context.Context, key string, dst any, ttl time.Duration, load func() (any, error), opts ...Option) error
 	// Delete invalidates key across cache instances.
 	Delete(ctx context.Context, key string) error
+	// Close stops cache-owned background work.
+	Close() error
 }
 
 type client struct {
-	options   Options
+	options   options
 	mem       *local
-	metric    Metrics
+	metric    metrics
 	logger    *slog.Logger
 	mu        sync.Mutex
 	loads     map[string]*load
@@ -46,50 +47,39 @@ type client struct {
 // New constructs a cache. GetConn is required and the caller owns its pool.
 func New(options ...Option) Cache {
 	opts := newOptions(options...)
-	if opts.Namespace == "" {
-		opts.Namespace = defaultNamespace
+	if opts.namespace == "" {
+		opts.namespace = defaultNamespace
 	}
-	if opts.Separator == "" {
-		opts.Separator = "#"
+	if opts.separator == "" {
+		opts.separator = "#"
 	}
-	if opts.RedisTTLFactor == 0 {
-		opts.RedisTTLFactor = 4
+	if opts.redisTTLFactor == 0 {
+		opts.redisTTLFactor = 4
 	}
-	if opts.RedisTTLFactor < 1 {
+	if opts.redisTTLFactor < 1 {
 		panic("RedisTTLFactor must be positive")
 	}
-	if opts.GetPolicy == 0 {
-		opts.GetPolicy = GetPolicyReturnExpired
-	}
-	if opts.CleanInterval == 0 {
-		opts.CleanInterval = 10 * time.Second
-	} else if opts.CleanInterval < time.Second {
+	if opts.cleanInterval == 0 {
+		opts.cleanInterval = 10 * time.Second
+	} else if opts.cleanInterval < time.Second {
 		panic("CleanInterval must be second at least")
 	}
-	if opts.GetConn == nil {
+	if opts.getConn == nil {
 		panic("GetConn is nil")
 	}
 	c := &client{options: opts, mem: newLocal(), loads: make(map[string]*load), done: make(chan struct{})}
-	if opts.DebugLog {
+	if opts.debugLog {
 		c.logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
-	c.metric = opts.Metric
-	c.metric.namespace = opts.Namespace
-	c.metric.separator = opts.Separator
-	if !opts.Disabled {
+	c.metric = opts.metric
+	c.metric.namespace = opts.namespace
+	c.metric.separator = opts.separator
+	if !opts.disabled {
 		c.watchDone = make(chan struct{})
 		go c.runJanitor()
 		go c.watchInvalidations()
 	}
 	return c
-}
-
-// Close stops cache-owned background work. External implementations without Close are unchanged.
-func Close(c Cache) error {
-	if closer, ok := c.(io.Closer); ok {
-		return closer.Close()
-	}
-	return nil
 }
 
 func (c *client) Close() error {
@@ -104,20 +94,20 @@ func (c *client) Close() error {
 	return nil
 }
 
-func (c *client) namespacedKey(key string) string { return c.options.Namespace + ":" + key }
-func (c *client) deleteChannel() string           { return c.options.Namespace + ":delete_channel" }
+func (c *client) namespacedKey(key string) string { return c.options.namespace + ":" + key }
+func (c *client) deleteChannel() string           { return c.options.namespace + ":delete_channel" }
 func (c *client) runJanitor() {
-	t := time.NewTicker(c.options.CleanInterval)
+	t := time.NewTicker(c.options.cleanInterval)
 	defer t.Stop()
 	for {
 		select {
 		case <-c.done:
 			return
 		case now := <-t.C:
-			stats := c.mem.clean(now, c.options.Namespace, c.options.Separator, c.metric.onMetric != nil)
+			stats := c.mem.clean(now, c.options.namespace, c.options.separator, c.metric.onMetric != nil)
 			for kind, stat := range stats {
-				c.metric.Set(kind, MetricTypeCount, stat.count)
-				c.metric.Set(kind, MetricTypeMemUsage, stat.bytes)
+				c.metric.set(kind, MetricTypeCount, stat.count)
+				c.metric.set(kind, MetricTypeMemUsage, stat.bytes)
 			}
 		}
 	}
@@ -176,8 +166,8 @@ func (c *client) GetObject(ctx context.Context, key string, dst any, ttl time.Du
 	if loader == nil {
 		return errors.New("cache: nil loader")
 	}
-	if ttl < 0 || ttl%time.Second != 0 || (ttl > 0 && int64(ttl) > math.MaxInt64/int64(c.options.RedisTTLFactor)) {
-		return ErrIllegalTTL
+	if ttl < 0 || ttl%time.Second != 0 || (ttl > 0 && int64(ttl) > math.MaxInt64/int64(c.options.redisTTLFactor)) {
+		return ErrInvalidTTL
 	}
 	c.mu.Lock()
 	if c.closed {
@@ -185,7 +175,7 @@ func (c *client) GetObject(ctx context.Context, key string, dst any, ttl time.Du
 		return errClosed
 	}
 	c.mu.Unlock()
-	if c.options.Disabled {
+	if c.options.disabled {
 		type loadResult struct {
 			value any
 			err   error
@@ -208,13 +198,14 @@ func (c *client) GetObject(ctx context.Context, key string, dst any, ttl time.Du
 		}
 	}
 	namespaced := c.namespacedKey(key)
-	defer c.metric.Observe()(namespaced, MetricTypeGetCache, &err)
-	policy := newOptions(options...).GetPolicy
-	if policy == 0 {
-		policy = c.options.GetPolicy
-	}
-	if policy != GetPolicyReturnExpired && policy != GetPolicyReloadOnExpiry {
-		return errors.New("cache: invalid get policy")
+	defer c.metric.observe()(namespaced, MetricTypeGetCache, &err)
+	allowStale := c.options.allowStale
+	if len(options) > 0 {
+		readOptions := c.options
+		for _, option := range options {
+			option(&readOptions)
+		}
+		allowStale = readOptions.allowStale
 	}
 	now := time.Now()
 	current := c.localGet(namespaced)
@@ -227,7 +218,7 @@ func (c *client) GetObject(ctx context.Context, key string, dst any, ttl time.Du
 	if c.logger != nil {
 		c.logger.Debug("cache lookup", "result", "local_miss_or_stale")
 	}
-	if current != nil && current.usable(now) && policy == GetPolicyReturnExpired {
+	if current != nil && current.usable(now) && allowStale {
 		work := c.startLoad(namespaced, target, ttl, loader, true)
 		select {
 		case <-work.ready:
@@ -242,8 +233,8 @@ func (c *client) GetObject(ctx context.Context, key string, dst any, ttl time.Du
 		}
 		return c.waitLoad(ctx, namespaced, work, dst, true)
 	}
-	work := c.startLoad(namespaced, target, ttl, loader, policy == GetPolicyReturnExpired)
-	return c.waitLoad(ctx, namespaced, work, dst, policy == GetPolicyReturnExpired)
+	work := c.startLoad(namespaced, target, ttl, loader, allowStale)
+	return c.waitLoad(ctx, namespaced, work, dst, allowStale)
 }
 
 func callLoader(load func() (any, error)) (value any, err error) {
@@ -257,7 +248,8 @@ func callLoader(load func() (any, error)) (value any, err error) {
 
 func (c *client) localGet(key string) *entry {
 	var metric string
-	defer c.metric.Observe()(key, &metric, nil)
+	observe := c.metric.observe()
+	defer func() { observe(key, metric, nil) }()
 	e := c.mem.get(key)
 	if e == nil {
 		metric = MetricTypeGetMemMiss
@@ -267,16 +259,4 @@ func (c *client) localGet(key string) *entry {
 		metric = MetricTypeGetMemExpired
 	}
 	return e
-}
-
-// DeleteFromMem invalidates only this instance; retained for existing test helpers.
-func (c *client) DeleteFromMem(key string) { c.invalidate(c.namespacedKey(key)) }
-
-// DeleteFromRedis removes only the shared entry; retained for existing test helpers.
-func (c *client) DeleteFromRedis(key string) error {
-	name := c.namespacedKey(key)
-	var err error
-	defer c.metric.Observe()(name, MetricTypeDeleteRedis, &err)
-	_, err = c.redisDo(context.Background(), "DEL", name)
-	return err
 }

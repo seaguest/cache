@@ -157,7 +157,7 @@ func TestRedisDeleteFencesLateLoad(t *testing.T) {
 				}
 			} else {
 				var persisted struct {
-					Object string `json:"object"`
+					Object string `json:"value"`
 				}
 				if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.Object != "new" {
 					t.Fatalf("persisted=%s err=%v", raw, err)
@@ -179,7 +179,7 @@ func TestRedisDeleteFencesLateLoad(t *testing.T) {
 		})
 	}
 }
-func TestRedisOldWireAndDisabledDelete(t *testing.T) {
+func TestRedisDisabledDelete(t *testing.T) {
 	p := integrationPool(t)
 	ns := fmt.Sprintf("wire-%d", time.Now().UnixNano())
 	enabled := New(GetConn(p.Get), Namespace(ns), OnError(func(context.Context, error) {})).(*client)
@@ -187,19 +187,11 @@ func TestRedisOldWireAndDisabledDelete(t *testing.T) {
 	disabled := New(GetConn(p.Get), Namespace(ns), Disabled(true), OnError(func(context.Context, error) {})).(*client)
 	defer disabled.Close()
 	waitSubscribers(t, p, enabled.deleteChannel(), 1)
-	// v1 wire fixture, not produced by the candidate encoder.
-	body := []byte(fmt.Sprintf(`{"object":{"Name":"old"},"size":0,"expire_at":%d}`, time.Now().Add(time.Minute).UnixMilli()))
-
-	conn := p.Get()
-	_, err := conn.Do("SET", enabled.namespacedKey("k"), body, "EX", 240)
-	conn.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
 	var value sample
-	if err := enabled.GetObject(context.Background(), "k", &value, time.Minute, func() (any, error) { return nil, fmt.Errorf("unexpected load") }); err != nil || value.Name != "old" {
-		t.Fatalf("old wire %+v %v", value, err)
+	if err := enabled.GetObject(context.Background(), "k", &value, time.Minute, func() (any, error) { return sample{Name: "cached"}, nil }); err != nil || value.Name != "cached" {
+		t.Fatalf("value %+v %v", value, err)
 	}
+	waitFill(enabled, "k")
 	if err := disabled.Delete(context.Background(), "k"); err != nil {
 		t.Fatal(err)
 	}
@@ -339,7 +331,7 @@ func TestPoolExhaustionWaitModes(t *testing.T) {
 			defer c.Close()
 			entered := make(chan struct{})
 			var once atomic.Bool
-			c.options.GetConn = func() redis.Conn {
+			c.options.getConn = func() redis.Conn {
 				if once.CompareAndSwap(false, true) {
 					close(entered)
 				}
@@ -390,11 +382,11 @@ func TestPublishedLoadExpiryAndFillMarker(t *testing.T) {
 			p := integrationPool(t)
 			c, _ := newTestClient()
 			defer c.Close()
-			c.options.Namespace = fmt.Sprintf("expired-%s-%d", tc.name, time.Now().UnixNano())
-			c.options.RedisTTLFactor = tc.factor
+			c.options.namespace = fmt.Sprintf("expired-%s-%d", tc.name, time.Now().UnixNano())
+			c.options.redisTTLFactor = tc.factor
 			entered, releaseFill := make(chan struct{}), make(chan struct{})
 			var checkouts atomic.Int32
-			c.options.GetConn = func() redis.Conn {
+			c.options.getConn = func() redis.Conn {
 				if checkouts.Add(1) == 3 {
 					close(entered)
 					<-releaseFill
@@ -427,7 +419,7 @@ func TestPublishedLoadExpiryAndFillMarker(t *testing.T) {
 			go func() {
 				var opts []Option
 				if tc.strict {
-					opts = append(opts, GetPolicy(GetPolicyReloadOnExpiry))
+					opts = append(opts, AllowStale(false))
 				}
 				result <- c.GetObject(context.Background(), "key", &fresh, time.Second, func() (any, error) { calls.Add(1); close(started); <-releaseNew; return "new", nil }, opts...)
 			}()
@@ -451,7 +443,7 @@ func TestPublishedLoadExpiryAndFillMarker(t *testing.T) {
 			raw, err := redis.Bytes(conn.Do("GET", c.namespacedKey("key")))
 			conn.Close()
 			var persisted struct {
-				Object string `json:"object"`
+				Object string `json:"value"`
 			}
 			if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.Object != "new" {
 				t.Fatalf("shared=%s err=%v", raw, err)
@@ -468,7 +460,7 @@ func TestPublishedLoadExpiryAndFillMarker(t *testing.T) {
 func TestRedisConcurrentFillsFirstWriterWins(t *testing.T) {
 	p := integrationPool(t)
 	ns := fmt.Sprintf("racing-%d", time.Now().UnixNano())
-	makeClient := func() *client { c, _ := newTestClient(); c.options.Namespace = ns; c.options.GetConn = p.Get; return c }
+	makeClient := func() *client { c, _ := newTestClient(); c.options.namespace = ns; c.options.getConn = p.Get; return c }
 	a, b, third := makeClient(), makeClient(), makeClient()
 	defer a.Close()
 	defer b.Close()
@@ -509,7 +501,7 @@ func TestRedisConcurrentFillsFirstWriterWins(t *testing.T) {
 	raw, err := redis.Bytes(conn.Do("GET", a.namespacedKey("k")))
 	conn.Close()
 	var item struct {
-		Object string `json:"object"`
+		Object string `json:"value"`
 	}
 	if err != nil || json.Unmarshal(raw, &item) != nil || item.Object != "winner" {
 		t.Fatalf("shared=%s err=%v", raw, err)

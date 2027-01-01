@@ -18,7 +18,7 @@ A standalone `SET NX` does not connect the later write to the delete. The claim 
 
 Clients do not wait for a cross-process lock. They can load concurrently against the same marker. The first still-fresh result that reaches the fill script consumes the marker and writes. Later fills are rejected. The script also checks the freshness deadline before consuming the marker. Otherwise an old result delayed past freshness could take the marker from a newer load and prevent that newer result from being stored.
 
-This fence requires participating writers to use the protocol, Redis to retain acknowledged writes, and loaders to read committed source data after claiming the marker. Old v1 writers do not participate and can still overwrite a newer value during a mixed-version rollout. A rejected shared fill does not install into L1. A locally detached load cannot install into L1 either.
+This fence requires participating writers to use the protocol, Redis to retain acknowledged writes, and loaders to read committed source data after claiming the marker. A rejected shared fill does not install into L1. A locally detached load cannot install into L1 either.
 
 ## Deadlines and failures
 

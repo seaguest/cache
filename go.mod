@@ -1,6 +1,6 @@
 module github.com/seaguest/cache
 
-go 1.22
+go 1.27.0
 
 require (
 	github.com/gomodule/redigo v1.8.9

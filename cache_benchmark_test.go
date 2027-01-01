@@ -18,7 +18,7 @@ type benchSample struct {
 	Nested map[string][]string
 }
 
-// BenchmarkL1 uses the same fixture and GetObject path as the v1 baseline.
+// BenchmarkL1 measures cached GetObject calls.
 func BenchmarkL1(b *testing.B) {
 	for _, size := range []int{1024, 10240} {
 		for _, kind := range []string{"json", "proto"} {
@@ -96,12 +96,10 @@ func BenchmarkColdBatch(b *testing.B) {
 		started, release := make(chan struct{}), make(chan struct{})
 		loader := func() (any, error) { loads.Add(1); close(started); <-release; return "value", nil }
 		failures := make(chan error, 8)
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
+		workers.Go(func() {
 			var dst string
 			failures <- c.GetObject(context.Background(), key, &dst, time.Minute, loader)
-		}()
+		})
 		<-started
 		waiters := make([]*signalingContext, 7)
 		for j := range waiters {
@@ -144,7 +142,7 @@ func (c timeoutConn) DoContext(ctx context.Context, _ string, _ ...any) (any, er
 func BenchmarkTimeout(b *testing.B) {
 	c, s := newTestClient()
 	defer c.Close()
-	c.options.GetConn = func() redis.Conn { return timeoutConn{fakeConn{s}} }
+	c.options.getConn = func() redis.Conn { return timeoutConn{fakeConn{s}} }
 	var loads atomic.Int64
 	loader := func() (any, error) { loads.Add(1); return "value", nil }
 	b.ReportAllocs()

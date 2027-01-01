@@ -16,7 +16,7 @@ import (
 type load struct {
 	asyncOnce   sync.Once
 	async       atomic.Bool
-	asyncMetric func(string, any, *error)
+	asyncMetric func(string, string, *error)
 	staleReady  chan struct{}
 	ready       chan struct{}
 	done        chan struct{}
@@ -45,7 +45,7 @@ func (c *client) startLoad(key string, target reflect.Type, ttl time.Duration, l
 	}
 	work := &load{staleReady: make(chan struct{}), ready: make(chan struct{}), done: make(chan struct{})}
 	if c.metric.onMetric != nil {
-		work.asyncMetric = c.metric.Observe()
+		work.asyncMetric = c.metric.observe()
 	}
 	if c.closed {
 		work.publish(nil, errClosed)
@@ -63,7 +63,7 @@ func (c *client) startLoad(key string, target reflect.Type, ttl time.Duration, l
 }
 
 func (c *client) install(key string, w *load, e *entry) {
-	observe := c.metric.Observe()
+	observe := c.metric.observe()
 	c.mu.Lock()
 	installed := !c.closed && c.loads[key] == w
 	if installed {
@@ -131,8 +131,7 @@ func (c *client) prepareLoad(key string, target reflect.Type, work *load) (*entr
 		work.stale = value
 		close(work.staleReady)
 	}
-	var decodeErr entryDecodeError
-	if err != nil && !(errors.As(err, &decodeErr) && decodeErr.corrupt) {
+	if err != nil && !errors.Is(err, errInvalidRecord) {
 		return nil, ""
 	}
 	select {
@@ -142,8 +141,7 @@ func (c *client) prepareLoad(key string, target reflect.Type, work *load) (*entr
 	}
 	marker, value, err := c.claim(key, target)
 	if err != nil {
-		var corrupt entryDecodeError
-		if !errors.As(err, &corrupt) || !corrupt.corrupt {
+		if !errors.Is(err, errInvalidRecord) {
 			c.report("claim Redis fill", err)
 			return nil, ""
 		}
@@ -155,7 +153,7 @@ func (c *client) prepareLoad(key string, target reflect.Type, work *load) (*entr
 }
 
 func (c *client) loadEntry(key string, target reflect.Type, ttl time.Duration, loader func() (any, error)) (*entry, []byte, error) {
-	observe := c.metric.Observe()
+	observe := c.metric.observe()
 	value, err := callLoader(loader)
 	observe(key, MetricTypeLoad, &err)
 	if err != nil {
@@ -165,9 +163,13 @@ func (c *client) loadEntry(key string, target reflect.Type, ttl time.Duration, l
 	if err = validateValue(value, target); err != nil {
 		return nil, nil, err
 	}
+	value = normalizeValue(value)
 	now := time.Now()
-	item := newItem(wireValue(value), ttl)
-	body, err := marshalItem(item, target)
+	var freshUntil time.Time
+	if ttl > 0 {
+		freshUntil = now.Add(ttl)
+	}
+	body, err := encodeRecord(value, freshUntil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -177,8 +179,8 @@ func (c *client) loadEntry(key string, target reflect.Type, ttl time.Duration, l
 	}
 	result := &entry{value: snapshot, size: len(body)}
 	if ttl > 0 {
-		result.freshUntil = time.UnixMilli(item.ExpireAt)
-		result.serveUntil = now.Add(ttl * time.Duration(c.options.RedisTTLFactor))
+		result.freshUntil = time.UnixMilli(freshUntil.UnixMilli())
+		result.serveUntil = now.Add(ttl * time.Duration(c.options.redisTTLFactor))
 		if result.freshUntil.After(result.serveUntil) {
 			result.freshUntil = result.serveUntil
 		}
@@ -221,13 +223,6 @@ func snapshotValue(value any) (snapshot any, err error) {
 	v := reflect.ValueOf(value)
 	if m, ok := value.(proto.Message); ok && v.Kind() == reflect.Pointer && !v.IsNil() {
 		return proto.Clone(m), nil
-	}
-	if v.Kind() == reflect.Struct {
-		ptr := reflect.New(v.Type())
-		if m, ok := ptr.Interface().(proto.Message); ok {
-			ptr.Elem().Set(v)
-			return proto.Clone(m), nil
-		}
 	}
 	return deepcopy.Copy(value), nil
 }

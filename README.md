@@ -1,11 +1,11 @@
 # cache
 
-A Go read-through cache with bounded process-local storage and a shared Redis tier. Each `GetObject` call supplies its loader. The v1 interface and existing options remain compatible.
+A Go read-through cache with bounded process-local storage and a shared Redis tier. Go 1.27 or newer is required. Each `GetObject` call supplies its loader.
 
 ```go
 // pool is an application-owned Redis connection pool.
 c := cache.New(cache.GetConn(pool.Get))
-defer cache.Close(c)
+defer c.Close()
 
 key := productKey(shopID, productID)
 var product Product
@@ -40,7 +40,7 @@ pool := &redis.Pool{
     },
 }
 c := cache.New(cache.GetConn(pool.Get))
-defer cache.Close(c)
+defer c.Close()
 // The application owns and closes pool, after closing the cache.
 ```
 
@@ -53,15 +53,21 @@ Reserve pool capacity for the subscription. `Wait: false` makes pool exhaustion 
 | Fresh local value | Return a copy without contacting Redis. |
 | Fresh Redis value | Copy it into local storage and return it. |
 | Usable stale value with default policy | Return stale data and refresh it in the background. |
-| Stale value with `GetPolicyReloadOnExpiry` | Wait for a fresh value or a loader error. |
+| Stale value with `AllowStale(false)` | Wait for a fresh value or a loader error. |
 | Miss | Read Redis, run the loader when needed and fill the cache. |
 | Redis failure | Report the error and use the loader. A successful load can populate local storage. |
+
+Use `AllowStale(false)` on a client to wait for fresh values by default, or on one read to override the client setting.
+
+```go
+err := c.GetObject(ctx, key, &product, 5*time.Minute, loadProduct, cache.AllowStale(false))
+```
 
 Concurrent same-key reads within one client share a load. Each caller receives an independent value. Canceling a waiter does not cancel shared work or modify that caller's destination later. Pass a non-nil pointer as destination. Loader errors are not cached. Corrupt Redis records are reported and reloaded.
 
 ## Values and expiration
 
-Ordinary structs use JSON for Redis and `github.com/seaguest/deepcopy` for local snapshots. Protobuf messages use ProtoJSON and `proto.Clone`. Values must be serializable and support lossless copying. Types with private fields should implement `DeepCopy() any` for local copies. If those fields affect the cached value, they must also survive a JSON round trip. A successful `nil` result resets the destination to its zero value. Non-nil empty collections remain empty.
+Ordinary structs use JSON for Redis and `github.com/seaguest/deepcopy` for local snapshots. Protobuf messages use ProtoJSON and `proto.Clone`. Values must be serializable and support lossless copying. Types with private fields should implement `DeepCopy() any` for local copies. If those fields affect the cached value, they must also survive a JSON round trip. A successful `nil` result resets the destination to its zero value. A Protobuf explicit null remains distinct from a nil message. Non-nil empty collections remain empty.
 
 TTL must be zero or a non-negative whole number of seconds whose retention calculation does not overflow. The load that writes an entry fixes its TTL. Changing TTL or read policy does not extend that entry. Redis retention is `RedisTTLFactor` times TTL, with a default factor of 4. Stale data is not returned after the retention deadline. Factor 1 disables the stale window. With zero TTL Redis retains the record indefinitely and L1 rechecks Redis after at most one minute.
 
@@ -73,13 +79,7 @@ Call `Delete` after the source update commits. A delete error can mean Redis del
 
 Use Redis **6.2 or newer** with a standalone or Sentinel-managed primary. The required commands are `GET`, `PTTL`, `SET`, `DEL`, `EVAL`, `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PUNSUBSCRIBE`, `PING`, `ECHO` and `TIME`. Redis Cluster is not supported.
 
-`Separator` defaults to `#` and affects metric grouping only. `OnMetric` keeps the v1 callback and metric names. Keys passed to that callback are application-provided. Callbacks may run concurrently and should return promptly. `DebugLog(true)` enables debug events without logging complete keys or values.
-
-## Wire compatibility
-
-The wire format keeps the v1 `namespace:key`, delete channel and `object`, `size` and `expire_at` fields. New records add an optional private `value_nil` field only when needed to distinguish a nil value from a ProtoJSON explicit null. V1 ignores unknown fields.
-
-Older `object:null` records cannot distinguish these cases. Reads use the target's ProtoJSON semantics. A v1 reader ignores the new field and may interpret an ambiguous nil as an explicit ProtoJSON null. Old writers can refill deleted data during a mixed-version rollout. Drain old writers before relying on the new fill protection and validate migration with the application's data.
+`Separator` defaults to `#` and affects metric grouping only. `OnMetric` receives cache event names and durations. Keys passed to that callback are application-provided. Callbacks may run concurrently and should return promptly. `DebugLog(true)` enables debug events without logging complete keys or values.
 
 ## Tests
 
@@ -89,21 +89,12 @@ Older `object:null` records cannot distinguish these cases. Reads use the target
 go test -tags=integration -race -count=1 ./...
 ```
 
-## Benchmark comparison
+## Benchmarks
 
-`BenchmarkL1` covers 1 KiB and 10 KiB nested Go and Protobuf values. Run five samples on the same machine, Go version and concurrency, comparing medians of ns/op and B/op. The v1 fixture is `testdata/v1_benchmark_test.go`. Place a copy alongside the v1.2.2 commit `e21588c21218b6b75987fc39de05b6b3a94c8844`, then run it with only that version's production files explicitly listed to avoid its broken legacy test entry.
-
-```sh
-go test -run '^$' -bench '^BenchmarkL1$' -benchmem -benchtime=200ms -count=5 \
-  cache.go mem_cache.go redis_cache.go item.go encoding.go option.go metrics.go v1_benchmark_test.go
-# In this repository
-go test -run '^$' -bench '^BenchmarkL1$' -benchmem -benchtime=200ms -count=5 ./...
-```
-
-The integration benchmark includes an isolated Redis hit, an eight-caller cold burst using the in-memory test double, and immediate simulated Redis failure. It reports Redis operations and source loads alongside timing and allocations.
+`BenchmarkL1` measures cached reads of 1 KiB and 10 KiB nested Go and Protobuf values. The integration benchmarks also measure Redis hits, cold bursts, simulated failures and timeouts. They report Redis operations and source loads alongside timing and allocations.
 
 ```sh
 go test -tags=integration -run '^$' -bench '^Benchmark(L1|ColdBatch|Fault|Timeout|RedisHit)$' -benchmem -benchtime=200ms -count=5 ./...
 ```
 
-The timeout benchmark uses a test double that waits for the configured Redis command deadline. These measurements do not establish production capacity. See [DESIGN.md](DESIGN.md) for failure and invalidation boundaries.
+These measurements do not establish production capacity. See [DESIGN.md](DESIGN.md) for failure and invalidation boundaries.

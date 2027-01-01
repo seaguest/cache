@@ -70,7 +70,7 @@ func (c *client) redisDo(ctx context.Context, command string, args ...any) (any,
 		return nil, errClosed
 	default:
 	}
-	conn := c.options.GetConn()
+	conn := c.options.getConn()
 	if conn == nil {
 		return nil, errors.New("cache: nil Redis connection")
 	}
@@ -89,8 +89,8 @@ func (c *client) report(operation string, err error) {
 	if err == nil || errors.Is(err, errClosed) {
 		return
 	}
-	if c.options.OnError != nil {
-		c.options.OnError(context.Background(), fmt.Errorf("cache: %s: %w", operation, err))
+	if c.options.onError != nil {
+		c.options.onError(context.Background(), fmt.Errorf("cache: %s: %w", operation, err))
 		return
 	}
 	slog.Warn("cache operation failed", "operation", operation)
@@ -98,7 +98,8 @@ func (c *client) report(operation string, err error) {
 
 func (c *client) readRedis(key string, target reflect.Type) (result *entry, err error) {
 	var kind string
-	defer c.metric.Observe()(key, &kind, &err)
+	observe := c.metric.observe()
+	defer func() { observe(key, kind, &err) }()
 	start := time.Now()
 	reply, err := c.redisDo(context.Background(), "EVAL", redisReadScript, 1, key)
 	if err != nil {
@@ -175,7 +176,7 @@ func (c *client) claim(key string, target reflect.Type) (string, *entry, error) 
 }
 
 func (c *client) fillRedis(key, marker string, body []byte, freshUntil, deadline time.Time) (accepted bool, err error) {
-	observe := c.metric.Observe()
+	observe := c.metric.observe()
 	if !time.Now().Before(freshUntil) {
 		return false, nil
 	}
@@ -208,24 +209,24 @@ func (c *client) Delete(ctx context.Context, key string) (err error) {
 		return errClosed
 	}
 	name := c.namespacedKey(key)
-	defer c.metric.Observe()(name, MetricTypeDeleteCache, &err)
+	defer c.metric.observe()(name, MetricTypeDeleteCache, &err)
 	c.invalidate(name)
 	defer c.invalidate(name)
-	delMetric := c.metric.Observe()
+	delMetric := c.metric.observe()
 	_, err = c.redisDo(ctx, "DEL", name, markerKey(name))
 	delMetric(name, MetricTypeDeleteRedis, &err)
 	if err != nil {
 		return err
 	}
 	_, err = c.redisDo(ctx, "PUBLISH", c.deleteChannel(), name)
-	if err != nil && c.options.OnError != nil {
-		c.options.OnError(ctx, err)
+	if err != nil && c.options.onError != nil {
+		c.options.onError(ctx, err)
 	}
 	return err
 }
 
 func (c *client) invalidate(name string) {
-	observe := c.metric.Observe()
+	observe := c.metric.observe()
 	c.mu.Lock()
 	c.mem.delete(name)
 	delete(c.loads, name)

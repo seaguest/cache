@@ -8,14 +8,11 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        go: ['1.22.x', '1.26.x', 'stable']
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: ${{ matrix.go }}
+          go-version: stable
       - name: Format
         run: test -z "$(gofmt -l $(git ls-files '*.go'))"
       - run: go vet ./...
