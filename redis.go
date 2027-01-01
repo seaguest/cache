@@ -137,13 +137,13 @@ func (c *client) fillRedis(key, marker string, body []byte, freshUntil, deadline
 			return false, nil
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
+	ctx, cancel := context.WithTimeout(c.workCtx, redisTimeout)
 	defer cancel()
 	v, err := c.rdb.Eval(ctx, redisFillScript, []string{key, markerKey(key)}, marker, body, millis, freshUntil.UnixMilli()).Int64()
 	if err != nil {
 		return false, err
 	}
-	if err == nil && v == 1 {
+	if v == 1 {
 		c.metric.finish(key, MetricTypeSetRedis, nil, started)
 	}
 	return v == 1, err
@@ -164,16 +164,22 @@ func (c *client) Delete(ctx context.Context, key string) (err error) {
 	c.invalidate(name)
 	defer c.invalidate(name)
 	delMetric := c.metric.start()
+	callerCtx := ctx
+	ctx, cancelClose := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.workCtx, cancelClose)
+	defer func() { stop(); cancelClose() }()
 	timed, cancel := context.WithTimeout(ctx, redisTimeout)
-	defer cancel()
 	err = c.rdb.Del(timed, name, markerKey(name)).Err()
+	cancel()
 	c.metric.finish(name, MetricTypeDeleteRedis, &err, delMetric)
 	if err != nil {
 		return err
 	}
+	timed, cancel = context.WithTimeout(ctx, redisTimeout)
 	err = c.rdb.Publish(timed, c.deleteChannel(), name).Err()
+	cancel()
 	if err != nil && c.options.onError != nil {
-		c.options.onError(ctx, err)
+		c.options.onError(callerCtx, err)
 	}
 	return err
 }
@@ -198,3 +204,11 @@ func decodeRedisEntry(raw, rawTTL any, start time.Time, target reflect.Type) (*e
 	}
 	return decodeEntry([]byte(body), ttl, start, target)
 }
+
+// callerValueContext retains request metadata while cache closure owns cancellation.
+type callerValueContext struct {
+	context.Context
+	caller context.Context
+}
+
+func (c callerValueContext) Value(key any) any { return c.caller.Value(key) }

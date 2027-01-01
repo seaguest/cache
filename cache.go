@@ -33,17 +33,19 @@ type Cache interface {
 }
 
 type client struct {
-	options   options
-	rdb       *redis.Client
-	mem       *local
-	metric    metrics
-	logger    *slog.Logger
-	mu        sync.Mutex
-	loads     map[string]*load
-	closed    bool
-	done      chan struct{}
-	watchDone chan struct{}
-	closeOnce sync.Once
+	options    options
+	rdb        *redis.Client
+	workCtx    context.Context
+	cancelWork context.CancelFunc
+	mem        *local
+	metric     metrics
+	logger     *slog.Logger
+	mu         sync.Mutex
+	loads      map[string]*load
+	closed     bool
+	done       chan struct{}
+	watchDone  chan struct{}
+	closeOnce  sync.Once
 }
 
 // New constructs a cache. The caller owns and closes rdb.
@@ -69,7 +71,18 @@ func New(rdb *redis.Client, options ...Option) Cache {
 	if rdb == nil {
 		panic("Redis client is nil")
 	}
-	c := &client{rdb: rdb.WithTimeout(redisTimeout), options: opts, mem: newLocal(), loads: make(map[string]*load), done: make(chan struct{})}
+	timeout := redisTimeout
+	for _, configured := range []time.Duration{rdb.Options().ReadTimeout, rdb.Options().WriteTimeout} {
+		if configured > 0 && configured < timeout {
+			timeout = configured
+		}
+	}
+	workCtx, cancelWork := context.WithCancel(context.Background())
+	cacheRedis := rdb
+	if !rdb.Options().ContextTimeoutEnabled {
+		cacheRedis = rdb.WithTimeout(timeout)
+	}
+	c := &client{rdb: cacheRedis, workCtx: workCtx, cancelWork: cancelWork, options: opts, mem: newLocal(), loads: make(map[string]*load), done: make(chan struct{})}
 	if opts.debugLog {
 		c.logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
@@ -88,6 +101,7 @@ func (c *client) Close() error {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
 		c.closed = true
+		c.cancelWork()
 		close(c.done)
 		c.loads = make(map[string]*load)
 		c.mem.clear()

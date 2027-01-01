@@ -122,7 +122,7 @@ func (c *client) runLoad(key string, target reflect.Type, ttl time.Duration, loa
 }
 
 func (c *client) prepareLoad(key string, target reflect.Type, work *load) (*entry, string) {
-	ctx, cancel := context.WithTimeout(context.Background(), redisTimeout)
+	ctx, cancel := context.WithTimeout(c.workCtx, redisTimeout)
 	defer cancel()
 	value, err := c.readRedis(ctx, key, target)
 	if err != nil {

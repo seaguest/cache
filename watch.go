@@ -15,7 +15,7 @@ func (c *client) watchInvalidations() {
 			return
 		default:
 		}
-		ps := c.rdb.Subscribe(context.Background(), c.deleteChannel())
+		ps := c.rdb.Subscribe(c.workCtx, c.deleteChannel())
 		finished := make(chan struct{})
 		go func() {
 			ticker := time.NewTicker(10 * time.Second)

@@ -5,6 +5,7 @@ package cache
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -461,27 +462,32 @@ func (h blockFillHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 func TestPoolExhaustionFallsBack(t *testing.T) {
 	p := redis.NewClient(&redis.Options{Network: "unix", Addr: integrationSocket, PoolSize: 1, MaxActiveConns: 1, PoolTimeout: time.Second, ContextTimeoutEnabled: true, MaxRetries: -1})
 	defer p.Close()
-	if err := p.Ping(context.Background()).Err(); err != nil {
-		t.Fatal(err)
-	}
+	var reports, loads atomic.Int32
+	c := New(p, OnError(func(context.Context, error) { reports.Add(1) })).(*client)
+	defer c.Close()
+	waitSubscribers(t, p, c.deleteChannel(), 1)
 	held := p.Conn()
 	defer held.Close()
-	blocked := make(chan struct{})
-	go func() { close(blocked); _ = held.BLPop(context.Background(), 2*time.Second, "pool-exhaustion").Err() }()
-	<-blocked
-	deadline := time.Now().Add(time.Second)
-	for p.PoolStats().IdleConns != 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	if err := held.Ping(context.Background()).Err(); err != nil {
+		t.Fatal(err)
 	}
-	c := New(p, Disabled(true)).(*client)
-	c.options.disabled = false
-	defer c.Close()
 	start := time.Now()
 	var value string
-	err := c.GetObject(context.Background(), "exhausted", &value, time.Minute, func() (any, error) { return "fallback", nil })
+	err := c.GetObject(context.Background(), "exhausted", &value, time.Minute, func() (any, error) { loads.Add(1); return "fallback", nil })
 	elapsed := time.Since(start)
-	if err != nil || value != "fallback" || elapsed > 500*time.Millisecond {
-		t.Fatalf("value=%q err=%v elapsed=%v", value, err, elapsed)
+	if err != nil || value != "fallback" || elapsed < 70*time.Millisecond || elapsed > 500*time.Millisecond || reports.Load() != 1 || loads.Load() != 1 {
+		t.Fatalf("value=%q err=%v elapsed=%v reports=%d loads=%d", value, err, elapsed, reports.Load(), loads.Load())
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		var v string
+		result <- c.GetObject(ctx, "cancelled", &v, time.Minute, func() (any, error) { return "late", nil })
+	}()
+	time.Sleep(10 * time.Millisecond)
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiter cancel: %v", err)
 	}
 }
 
@@ -538,5 +544,80 @@ func TestRedisReconnectAfterMissedDeleteZeroTTL(t *testing.T) {
 	var calls atomic.Int32
 	if err := c.GetObject(context.Background(), "k", &value, 0, func() (any, error) { calls.Add(1); return "unexpected", nil }); err != nil || value != "new" || calls.Load() != 0 {
 		t.Fatalf("value=%q calls=%d err=%v", value, calls.Load(), err)
+	}
+}
+
+func TestCloseCancelsDeleteWaitingForPool(t *testing.T) {
+	p := redis.NewClient(&redis.Options{Network: "unix", Addr: integrationSocket, PoolSize: 1, MaxActiveConns: 1, ContextTimeoutEnabled: true, MaxRetries: -1})
+	defer p.Close()
+	c := New(p, Namespace(fmt.Sprintf("close-wait-%d", time.Now().UnixNano())), OnError(func(context.Context, error) {})).(*client)
+	waitSubscribers(t, p, c.deleteChannel(), 1)
+	key := c.namespacedKey("k")
+	if err := p.Set(context.Background(), key, "preserved", time.Minute).Err(); err != nil {
+		t.Fatal(err)
+	}
+	held := p.Conn()
+	if err := held.Ping(context.Background()).Err(); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { result <- c.Delete(context.Background(), "k") }()
+	deadline := time.Now().Add(time.Second)
+	for p.PoolStats().PendingRequests == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if p.PoolStats().PendingRequests == 0 {
+		held.Close()
+		c.Close()
+		t.Fatal("delete did not wait for pool")
+	}
+	c.Close()
+	err := <-result
+	held.Close()
+	if err == nil {
+		t.Fatal("delete succeeded after close")
+	}
+	value, err := p.Get(context.Background(), key).Result()
+	if err != nil || value != "preserved" {
+		t.Fatalf("value=%q err=%v", value, err)
+	}
+}
+
+type countingHook struct{ calls *atomic.Int32 }
+
+func (h countingHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h countingHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h countingHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if cmd.Name() == "eval" {
+			h.calls.Add(1)
+		}
+		return next(ctx, cmd)
+	}
+}
+func TestClientHookAndTimeoutOwnership(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			p := redis.NewClient(&redis.Options{Network: "unix", Addr: integrationSocket, ContextTimeoutEnabled: enabled, ReadTimeout: 40 * time.Millisecond, WriteTimeout: 60 * time.Millisecond, MaxRetries: -1})
+			defer p.Close()
+			var calls atomic.Int32
+			p.AddHook(countingHook{calls: &calls})
+			c := New(p, Namespace(fmt.Sprintf("hook-%v-%d", enabled, time.Now().UnixNano())), OnError(func(context.Context, error) {})).(*client)
+			defer c.Close()
+			waitSubscribers(t, p, c.deleteChannel(), 1)
+			if !enabled && (c.rdb.Options().ReadTimeout != 40*time.Millisecond || c.rdb.Options().WriteTimeout != 40*time.Millisecond) {
+				t.Fatalf("clone timeouts read=%v write=%v", c.rdb.Options().ReadTimeout, c.rdb.Options().WriteTimeout)
+			}
+			var value string
+			if err := c.GetObject(context.Background(), "k", &value, time.Minute, func() (any, error) { return "v", nil }); err != nil {
+				t.Fatal(err)
+			}
+			waitFill(c, "k")
+			if (calls.Load() > 0) != enabled {
+				t.Fatalf("enabled=%v hook calls=%d", enabled, calls.Load())
+			}
+		})
 	}
 }

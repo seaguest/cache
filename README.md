@@ -63,7 +63,7 @@ err := c.GetObject(ctx, key, &product, 5*time.Minute, loadProduct, cache.AllowSt
 
 Concurrent same-key reads within one client share a load. Each caller receives an independent value. Canceling a waiter does not cancel shared work or modify that caller's destination later. Pass a non-nil pointer as destination. Loader errors are not cached. Corrupt Redis records are reported and reloaded.
 
-The cache shares the supplied client pool through a timeout clone; it never closes that pool. Read and claim share a 100 ms context budget, and the clone limits each socket read and write to 100 ms. `ContextTimeoutEnabled` must be enabled to apply the remaining context deadline to socket I/O. Pool acquisition, dial timeout, retry count and retry backoff are controlled by the application client; default retries and dial behavior can exceed 100 ms. For predictable fallback, configure those values explicitly as above. Redis commands can be retried if the client enables retries; `Delete` can have succeeded even if its final result is an error.
+The cache never closes the supplied client. With `ContextTimeoutEnabled` enabled, it uses the supplied client directly, preserving its hooks and shorter socket timeouts. Otherwise it uses a shared-pool timeout clone to limit each socket read and write to at most 100 ms; go-redis v9.23.0 does not copy application hooks to this clone. Read and claim share a 100 ms context budget; enable `ContextTimeoutEnabled` to apply the remaining context deadline to socket I/O. Pool acquisition, dial timeout, retry count and retry backoff are controlled by the application client; default retries and dial behavior can exceed 100 ms. For predictable fallback, configure those values explicitly as above. Redis commands can be retried if the client enables retries; `Delete` can have succeeded even if its final result is an error.
 
 ## Values and expiration
 
@@ -77,7 +77,7 @@ Redis errors go to `OnError`, or to the default logger when no callback is suppl
 
 Call `Delete` after the source update commits. A delete error can mean Redis deletion succeeded but publishing failed. Do not repeat the source transaction on that basis. `Disabled(true)` bypasses cache reads while `Delete` still invalidates shared data. `Close` stops cache-owned work without closing the application pool. A user loader that blocks indefinitely cannot be forcibly stopped.
 
-Use Redis **6.2 or newer** with a standalone or Sentinel-managed primary. The required commands are `GET`, `PTTL`, `SET`, `DEL`, `EVAL`, `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PUNSUBSCRIBE`, `PING`, `ECHO` and `TIME`. Redis Cluster is not supported.
+Use Redis **6.2 or newer** with a standalone or Sentinel-managed primary. The required commands are `GET`, `PTTL`, `SET`, `DEL`, `EVAL`, `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PING` and `TIME`. Redis Cluster is not supported.
 
 `Separator` defaults to `#` and affects metric grouping only. `OnMetric` receives cache event names and durations. Keys passed to that callback are application-provided. Callbacks may run concurrently and should return promptly. `DebugLog(true)` enables debug events without logging complete keys or values.
 

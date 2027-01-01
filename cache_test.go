@@ -151,7 +151,8 @@ func newTestClient() (*client, *fakeStore) {
 	opts.separator = "#"
 	opts.redisTTLFactor = 4
 	opts.allowStale = true
-	c := &client{rdb: fakeClient(fakeConn{s}.DoContext), options: opts, mem: newLocal(), loads: map[string]*load{}, done: make(chan struct{})}
+	workCtx, cancelWork := context.WithCancel(context.Background())
+	c := &client{workCtx: workCtx, cancelWork: cancelWork, rdb: fakeClient(fakeConn{s}.DoContext), options: opts, mem: newLocal(), loads: map[string]*load{}, done: make(chan struct{})}
 	c.metric.prefix = "test:"
 	c.metric.separator = "#"
 	return c, s
@@ -941,11 +942,6 @@ func TestCloseWhileConnectionAcquisitionBlocked(t *testing.T) {
 	c.rdb = fakeClient(func(ctx context.Context, cmd string, args ...any) (any, error) {
 		close(entered)
 		<-release
-		select {
-		case <-c.done:
-			return nil, errClosed
-		default:
-		}
 		return fakeConn{s}.DoContext(ctx, cmd, args...)
 	})
 	result := make(chan error, 1)
@@ -1304,5 +1300,42 @@ func TestEncodeRecordRoundTrip(t *testing.T) {
 	entry, err := decodeEntry(body, int64(time.Hour/time.Millisecond), until.Add(-time.Minute), reflect.TypeOf(value))
 	if err != nil || !reflect.DeepEqual(entry.value, value) || !entry.freshUntil.Equal(until) {
 		t.Fatalf("entry=%+v err=%v", entry, err)
+	}
+}
+
+func TestDeleteSeparateBudgetsAndCallerDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		deadline time.Duration
+		wantErr  bool
+	}{
+		{"separate", 0, false}, {"caller_deadline", 110 * time.Millisecond, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := newTestClient()
+			defer c.Close()
+			var calls atomic.Int32
+			c.rdb = fakeClient(func(ctx context.Context, cmd string, args ...any) (any, error) {
+				calls.Add(1)
+				timer := time.NewTimer(70 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					return int64(1), nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			})
+			ctx := context.Background()
+			if tc.deadline > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+				defer cancel()
+			}
+			err := c.Delete(ctx, "key")
+			if (err != nil) != tc.wantErr || calls.Load() != 2 {
+				t.Fatalf("err=%v calls=%d", err, calls.Load())
+			}
+		})
 	}
 }
