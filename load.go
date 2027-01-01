@@ -13,6 +13,18 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// Retain a small number of warm stacks for Redis reads. This caps idle
+// goroutines only. Every load can start immediately, even from another loader.
+const maxIdleLoads = 16
+
+type loadRequest struct {
+	key    string
+	target reflect.Type
+	ttl    time.Duration
+	loader func() (any, error)
+	work   *load
+}
+
 type load struct {
 	asyncOnce  sync.Once
 	async      atomic.Bool
@@ -59,7 +71,12 @@ func (c *client) startLoad(key string, target reflect.Type, ttl time.Duration, l
 		}
 	}
 	c.loads[key] = work
-	go c.runLoad(key, target, ttl, loader, work)
+	request := loadRequest{key: key, target: target, ttl: ttl, loader: loader, work: work}
+	select {
+	case c.loadHandoff <- request:
+	default:
+		go c.runLoads(request)
+	}
 	return work
 }
 
@@ -73,6 +90,24 @@ func (c *client) install(key string, w *load, e *entry) {
 	c.mu.Unlock()
 	if installed {
 		c.metric.finish(key, MetricTypeSetMem, nil, started)
+	}
+}
+
+func (c *client) runLoads(request loadRequest) {
+	for {
+		c.runLoad(request.key, request.target, request.ttl, request.loader, request.work)
+		request = loadRequest{} // Drop the previous loader and result before going idle.
+		if c.idleLoads.Add(1) > maxIdleLoads {
+			c.idleLoads.Add(-1)
+			return
+		}
+		select {
+		case request = <-c.loadHandoff:
+			c.idleLoads.Add(-1)
+		case <-c.workCtx.Done():
+			c.idleLoads.Add(-1)
+			return
+		}
 	}
 }
 

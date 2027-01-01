@@ -9,6 +9,7 @@ import (
 	"os"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -42,6 +43,8 @@ type client struct {
 	logger        *slog.Logger
 	mu            sync.Mutex
 	loads         map[string]*load
+	loadHandoff   chan loadRequest
+	idleLoads     atomic.Int32
 	deleteCancels map[uint64]context.CancelFunc
 	nextDelete    uint64
 	closed        bool
@@ -91,6 +94,7 @@ func New(rdb *redis.Client, options ...Option) Cache {
 	c.metric.prefix = opts.namespace + ":"
 	c.metric.separator = opts.separator
 	if !opts.disabled {
+		c.loadHandoff = make(chan loadRequest)
 		c.watchDone = make(chan struct{})
 		go c.runJanitor()
 		go c.watchInvalidations()
