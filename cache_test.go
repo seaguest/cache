@@ -1256,3 +1256,16 @@ func TestCachedTypeMismatchPreservesDestination(t *testing.T) {
 		t.Fatalf("err=%v dst=%+v loaded=%t", err, dst, loaded.Load())
 	}
 }
+
+func TestEncodeRecordRoundTrip(t *testing.T) {
+	value := map[string][]string{"special": {"<&\u2028>"}, "empty": {}}
+	until := time.UnixMilli(1700000000123)
+	body, err := encodeRecord(value, until)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := decodeEntry(body, int64(time.Hour/time.Millisecond), until.Add(-time.Minute), reflect.TypeOf(value))
+	if err != nil || !reflect.DeepEqual(entry.value, value) || !entry.freshUntil.Equal(until) {
+		t.Fatalf("entry=%+v err=%v", entry, err)
+	}
+}

@@ -181,3 +181,19 @@ func BenchmarkL1Parallel(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkEncodeRecord measures encoding ordinary nested values for Redis.
+func BenchmarkEncodeRecord(b *testing.B) {
+	for _, size := range []int{1024, 10240} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			value := benchSample{Name: "sample", Nested: map[string][]string{"value": {strings.Repeat("a", size)}}}
+			until := time.UnixMilli(1700000000123)
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := encodeRecord(value, until); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

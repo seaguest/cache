@@ -90,10 +90,10 @@ go test -tags=integration -race -count=1 ./...
 
 ## Benchmarks
 
-`BenchmarkL1` measures cached reads of 1 KiB and 10 KiB nested Go and Protobuf values. `BenchmarkL1Parallel` measures concurrent strict reads with metrics enabled. The integration benchmarks also measure Redis hits, cold bursts, simulated failures and timeouts. They report Redis operations and source loads alongside timing and allocations.
+`BenchmarkL1` measures cached reads of 1 KiB and 10 KiB nested Go and Protobuf values. `BenchmarkL1Parallel` measures concurrent strict reads with metrics enabled. `BenchmarkEncodeRecord` measures encoding nested Go values. The integration benchmarks also measure Redis hits, cold bursts, simulated failures and timeouts. They report Redis operations and source loads alongside timing and allocations.
 
 ```sh
-go test -tags=integration -run '^$' -bench '^Benchmark(L1|L1Parallel|ColdBatch|Fault|Timeout|RedisHit)$' -benchmem -benchtime=200ms -count=5 ./...
+go test -tags=integration -run '^$' -bench '^Benchmark(L1|L1Parallel|EncodeRecord|ColdBatch|Fault|Timeout|RedisHit)$' -benchmem -benchtime=200ms -count=5 ./...
 ```
 
 These measurements do not establish production capacity. See [DESIGN.md](DESIGN.md) for failure and invalidation boundaries.

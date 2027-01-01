@@ -12,27 +12,23 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-type record struct {
-	Value      json.RawMessage `json:"value"`
-	FreshUntil int64           `json:"fresh_until"`
-	Nil        bool            `json:"nil,omitempty"`
+type record[T any] struct {
+	Value      T     `json:"value"`
+	FreshUntil int64 `json:"fresh_until"`
+	Nil        bool  `json:"nil,omitempty"`
 }
 
 func encodeRecord(value any, freshUntil time.Time) ([]byte, error) {
-	r := record{Nil: value == nil}
+	r := record[any]{Value: value, Nil: value == nil}
 	if !freshUntil.IsZero() {
 		r.FreshUntil = freshUntil.UnixMilli()
 	}
-	var err error
-	if r.Nil {
-		r.Value = json.RawMessage("null")
-	} else if message, ok := value.(proto.Message); ok {
-		r.Value, err = protojson.Marshal(message)
-	} else {
-		r.Value, err = json.Marshal(value)
-	}
-	if err != nil {
-		return nil, err
+	if message, ok := value.(proto.Message); ok {
+		payload, err := protojson.Marshal(message)
+		if err != nil {
+			return nil, err
+		}
+		r.Value = json.RawMessage(payload)
 	}
 	return json.Marshal(r)
 }
@@ -59,7 +55,7 @@ func normalizeValue(value any) any {
 }
 
 func decodeEntry(body []byte, pttl int64, start time.Time, target reflect.Type) (*entry, error) {
-	var raw record
+	var raw record[json.RawMessage]
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("%w: %v", errInvalidRecord, err)
 	}
