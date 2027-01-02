@@ -177,17 +177,8 @@ func (c *Cache) Delete(ctx context.Context, key string) error {
 		p.Publish(ctx, c.deleteChannel(), redisKey)
 		return nil
 	})
-	c.invalidate(redisKey)
-	return err
-}
-
-// invalidate removes the local entry and detaches the running load, which then
-// stores nothing.
-func (c *Cache) invalidate(redisKey string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.local.delete(redisKey)
-	delete(c.flights, redisKey)
+	return err
 }
 
 // LocalStats returns the usable local entries and the eviction count.

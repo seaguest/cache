@@ -140,7 +140,7 @@ func (c *Cache) run[T any](ctx context.Context, redisKey string, ttl time.Durati
 		return
 	}
 	if cached != nil {
-		c.storeLocal(redisKey, f, cached)
+		c.local.set(redisKey, cached)
 		f.finish(cached, SourceRedis, nil)
 		return
 	}
@@ -150,7 +150,9 @@ func (c *Cache) run[T any](ctx context.Context, redisKey string, ttl time.Durati
 		return
 	}
 	f.finish(loaded, SourceLoader, nil)
-	c.store(redisKey, f, loaded, body, ttl)
+	if !c.options.disabled && c.ctx.Err() == nil {
+		c.store(redisKey, loaded, body, ttl)
+	}
 }
 
 // fail ends the flight with err. It reports err when callers may not see it.
@@ -220,27 +222,11 @@ func (c *Cache) loadEntry[T any](ctx context.Context, ttl time.Duration, load fu
 	return e, body, nil
 }
 
-// store writes a loaded value to Redis and the local tier, unless the flight
-// was detached.
-func (c *Cache) store(redisKey string, f *flight, e *entry, body []byte, ttl time.Duration) {
-	c.mu.Lock()
-	detached := c.flights[redisKey] != f
-	c.mu.Unlock()
-	if detached {
-		return
-	}
+// store writes a loaded value to Redis and the local tier.
+func (c *Cache) store(redisKey string, e *entry, body []byte, ttl time.Duration) {
 	ctx, cancel := context.WithTimeout(c.ctx, redisTimeout)
 	defer cancel()
 	// Zero, for TTL 0, sets no expiry.
 	c.report("write Redis", c.rdb.Set(ctx, redisKey, body, ttl*time.Duration(c.options.redisTTLFactor)).Err())
-	c.storeLocal(redisKey, f, e)
-}
-
-// storeLocal stores e unless the flight was detached by a Delete or Close.
-func (c *Cache) storeLocal(redisKey string, f *flight, e *entry) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.flights[redisKey] == f {
-		c.local.set(redisKey, e)
-	}
+	c.local.set(redisKey, e)
 }

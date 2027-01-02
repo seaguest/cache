@@ -195,29 +195,6 @@ func TestReadThroughAndIsolation(t *testing.T) {
 		t.Fatalf("L2=%+v loads=%d", third, loads.Load())
 	}
 }
-func TestDeleteFencesLateLoad(t *testing.T) {
-	c, _ := newTestCache(t)
-	defer c.Close()
-	started, release := make(chan struct{}), make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		_, err := c.Get(context.Background(), "key", time.Minute, blocked("old", started, release))
-		done <- err
-	}()
-	<-started
-	if err := c.Delete(context.Background(), "key"); err != nil {
-		t.Fatal(err)
-	}
-	mustGet(t, c, "key", value("new"))
-	close(release)
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	c.local.clear()
-	if result := mustGet(t, c, "key", value("unexpected")); result != "new" {
-		t.Fatalf("got %q", result)
-	}
-}
 func TestFailureUsesLocal(t *testing.T) {
 	c, s := newTestCache(t)
 	defer c.Close()
@@ -827,9 +804,6 @@ func TestCompletedLoadIsReusedWhileFresh(t *testing.T) {
 	}
 	close(release)
 	<-old.done
-	if got := mustGet(t, c, "k", unexpected[string]); got != "new" {
-		t.Fatalf("the replaced load stored locally: %q", got)
-	}
 }
 func TestLocalLRUCapacityAndReload(t *testing.T) {
 	c, _ := newTestCache(t)

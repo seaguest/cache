@@ -19,7 +19,7 @@ After the source transaction commits, invalidate the cached value.
 err := c.Delete(ctx, key)
 ```
 
-**`Delete` does not fence loads.** A load that read the source before the update, and is still running or writing when `Delete` is called, can write the old value back. This happens mostly across processes; a `Cache` drops the loads it is running itself, except one already writing. The old value then stays fresh for up to the TTL and, with the default `AllowStale`, can be returned stale until the retention ends. With TTL 0 it stays until the next `Delete` or overwrite.
+**`Delete` does not fence loads.** A load that read the source before the update, and is still running or writing when `Delete` is called, can write the old value back, in any process including this one. A `Get` that follows `Delete` can also join such a load and receive the old value. The old value then stays fresh for up to the TTL and, with the default `AllowStale`, can be returned stale until the retention ends. With TTL 0 it stays until the next `Delete` or overwrite.
 
 The application defines `productKey` and `products.Find`. Include tenant, resource and schema version in each key. A key must identify one format, one result and interchangeable loaders. Change the key version for an incompatible schema.
 

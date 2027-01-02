@@ -18,7 +18,7 @@ Nothing ties a write to the deletes before it:
 
 This is accepted. The old value stays fresh for up to the TTL. After that the default read policy can still return it once more while a refresh runs, until the retention ends. With TTL 0 it stays until the next `Delete` or overwrite, and local storage keeps rereading it.
 
-A `Cache` narrows the race for its own loads: `Delete` detaches the running load, which then writes neither Redis nor local storage. A load that passed that check before `Delete` detached it can still write. A Pub/Sub message or a subscription confirmation does not detach loads. Use a new key version, not this cache, where an old value must never return.
+Loads of the same `Cache` are not treated differently: `Delete` removes the local entry and leaves the running load, which later writes Redis and local storage, and a `Get` after `Delete` can join it. Use a new key version, not this cache, where an old value must never return.
 
 ## Deadlines and failures
 
