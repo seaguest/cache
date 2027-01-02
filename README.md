@@ -80,7 +80,7 @@ Redis errors go to `OnError`, or to the default logger when no callback is suppl
 
 Call `Delete` after the source update commits. It returns its errors and does not report them to `OnError`. A delete error can mean Redis deletion succeeded but publishing failed. Do not repeat the source transaction on that basis. `Disabled(true)` runs the loader on every read and stores nothing, with the same JSON round trip, while `Delete` still invalidates shared data. `Close` stops cache-owned work without closing the application pool; later calls return `ErrClosed`. A user loader that ignores its context cannot be forcibly stopped.
 
-Use Redis **6.2 or newer** with a standalone or Sentinel-managed primary. The required commands are `GET`, `PTTL`, `SET`, `DEL`, `EVAL`, `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PING` and `TIME`. Redis Cluster is not supported.
+Use Redis **6.2 or newer** with a standalone or Sentinel-managed primary. The required commands are `GET`, `PTTL`, `SET`, `DEL`, `EVAL`, `EVALSHA`, `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PING` and `TIME`. Redis Cluster is not supported.
 
 ## Local memory
 

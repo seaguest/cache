@@ -512,11 +512,35 @@ func (h blockFillHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis
 }
 func (h blockFillHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		if cmd.Name() == "eval" && h.count.Add(1) == 3 {
+		// The first fill attempt by hash. A NOSCRIPT retry follows the release.
+		if cmd.Name() == "evalsha" && cmd.Args()[1] == fillScript.Hash() && h.count.Add(1) == 1 {
 			close(h.entered)
 			<-h.release
 		}
 		return next(ctx, cmd)
+	}
+}
+
+// A Redis that lost its script cache is sent the source again.
+func TestRedisScriptFlushFallsBack(t *testing.T) {
+	p := integrationPool(t)
+	c := New(p, 64<<20, Namespace(fmt.Sprintf("flush-%d", time.Now().UnixNano())), OnError(func(_ context.Context, err error) { t.Error(err) }))
+	defer c.Close()
+	// A late subscribe confirmation would detach the load that is waited for.
+	waitSubscribers(t, p, c.deleteChannel(), 1)
+	waitWatching(t, p, c)
+	for _, key := range []string{"before", "after"} {
+		if err := p.ScriptFlush(context.Background()).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if v, err := c.Get(context.Background(), key, time.Minute, value(key)); err != nil || v != key {
+			t.Fatalf("value=%q err=%v", v, err)
+		}
+		waitFill(c, key)
+		c.local.clear()
+		if v, err := c.Get(context.Background(), key, time.Minute, unexpected[string]); err != nil || v != key {
+			t.Fatalf("shared value=%q err=%v", v, err)
+		}
 	}
 }
 
@@ -617,7 +641,7 @@ func (h countingHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.
 }
 func (h countingHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		if cmd.Name() == "eval" {
+		if cmd.Name() == "evalsha" {
 			h.calls.Add(1)
 		}
 		return next(ctx, cmd)

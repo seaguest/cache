@@ -112,13 +112,13 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, 
 			return nil, errors.New("publish unavailable")
 		}
 		return int64(1), nil
-	case "EVAL":
+	case "EVALSHA":
 		switch args[0].(string) {
-		case readScript:
+		case readScript.Hash():
 			s.reads++
 			v, ttl := get(args[2].(string))
 			return []any{v, ttl}, nil
-		case claimScript:
+		case claimScript.Hash():
 			key, mk := args[2].(string), args[3].(string)
 			id := args[4].(string)
 			v, _ := get(mk)
@@ -128,7 +128,7 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, 
 			m, _ := get(mk)
 			data, ttl := get(key)
 			return []any{m, data, ttl}, nil
-		case fillScript:
+		case fillScript.Hash():
 			if s.failSet {
 				return nil, errors.New("write unavailable")
 			}

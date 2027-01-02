@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -14,23 +16,24 @@ const (
 	markerTTL    = time.Hour
 )
 
-const (
-	readScript = `
+// Scripts run by hash; go-redis sends the source when Redis does not have it.
+var (
+	readScript = redis.NewScript(`
 local value = redis.call('GET', KEYS[1])
 return {value, redis.call('PTTL', KEYS[1])}
-`
+`)
 
 	// Claim a shared marker and recheck the value atomically before loading.
 	// Deleting even an absent data key also removes this marker, fencing old fills.
-	claimScript = `
+	claimScript = redis.NewScript(`
 redis.call('SET', KEYS[2], ARGV[1], 'NX', 'EX', ARGV[2])
 local marker = redis.call('GET', KEYS[2])
 local value = redis.call('GET', KEYS[1])
 return {marker, value, redis.call('PTTL', KEYS[1])}
-`
+`)
 
 	// Only the first still-fresh result may consume the marker and fill Redis.
-	fillScript = `
+	fillScript = redis.NewScript(`
 if redis.call('GET', KEYS[2]) ~= ARGV[1] then
     return 0
 end
@@ -46,7 +49,7 @@ else
     redis.call('SET', KEYS[1], ARGV[2])
 end
 return 1
-`
+`)
 )
 
 func markerKey(key string) string {
@@ -55,7 +58,7 @@ func markerKey(key string) string {
 
 func (c *Cache) readRedis[T any](ctx context.Context, redisKey string) (*entry, error) {
 	start := time.Now()
-	vals, err := c.rdb.Eval(ctx, readScript, []string{redisKey}).Slice()
+	vals, err := readScript.Run(ctx, c.rdb, []string{redisKey}).Slice()
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +73,7 @@ func (c *Cache) readRedis[T any](ctx context.Context, redisKey string) (*entry, 
 
 func (c *Cache) claim[T any](ctx context.Context, redisKey string) (string, *entry, error) {
 	start := time.Now()
-	vals, err := c.rdb.Eval(ctx, claimScript, []string{redisKey, markerKey(redisKey)}, rand.Text(), int(markerTTL/time.Second)).Slice()
+	vals, err := claimScript.Run(ctx, c.rdb, []string{redisKey, markerKey(redisKey)}, rand.Text(), int(markerTTL/time.Second)).Slice()
 	if err != nil {
 		return "", nil, err
 	}
@@ -104,7 +107,7 @@ func (c *Cache) storeRedis(redisKey, marker string, body []byte, freshUntil, dea
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, redisTimeout)
 	defer cancel()
-	v, err := c.rdb.Eval(ctx, fillScript, []string{redisKey, markerKey(redisKey)}, marker, body, millis, freshUntil.UnixMilli()).Int64()
+	v, err := fillScript.Run(ctx, c.rdb, []string{redisKey, markerKey(redisKey)}, marker, body, millis, freshUntil.UnixMilli()).Int64()
 	if err != nil {
 		return false, err
 	}
