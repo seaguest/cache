@@ -72,11 +72,11 @@ Ordinary values use JSON for Redis, and local storage keeps the value decoded fr
 
 A `nil` result is cached and returned as `nil`. A Protobuf explicit null remains distinct from a nil message. Non-nil empty collections remain empty.
 
-TTL must be zero or a non-negative whole number of seconds whose retention calculation does not overflow. The load that writes an entry fixes its TTL. Changing TTL or read policy does not extend that entry. Redis retention is `RedisTTLFactor` times TTL, with a default factor of 4. Stale data is not returned after the retention deadline. Factor 1 disables the stale window. With zero TTL Redis retains the record indefinitely and L1 rechecks Redis after at most one minute.
+TTL must be zero or a non-negative whole number of seconds whose retention calculation does not overflow. The load that writes an entry fixes its TTL. Changing TTL or read policy does not extend that entry. Redis retention is `RedisTTLFactor` times TTL, with a default factor of 4. Stale data is not returned after the retention deadline. Factor 1 disables the stale window. With zero TTL Redis retains the record indefinitely and local storage rechecks Redis after at most one minute.
 
 ## Failures and operations
 
-Redis errors go to `OnError`, or to the default logger when no callback is supplied. A loader error is returned to the waiting callers and is reported to `OnError` only when a stale value may have hidden it. If every caller gave up before the loader failed, it is neither returned nor reported, so a loader that must log its errors should do so itself. L1 remains usable within its deadline during an outage. Pub/Sub is best effort. A disconnected instance may serve stale data within the allowed window. Subscription confirmation clears L1 and detaches earlier loads. This cache is unsuitable for authorization, quotas or other decisions requiring immediate revocation.
+Redis errors go to `OnError`, or to the default logger when no callback is supplied. A loader error is returned to the waiting callers and is reported to `OnError` only when a stale value may have hidden it. If every caller gave up before the loader failed, it is neither returned nor reported, so a loader that must log its errors should do so itself. Local storage remains usable within its deadline during an outage. Pub/Sub is best effort. A disconnected instance may serve stale data within the allowed window. Subscription confirmation clears local storage and detaches earlier loads. This cache is unsuitable for authorization, quotas or other decisions requiring immediate revocation.
 
 Call `Delete` after the source update commits. It returns its errors and does not report them to `OnError`. A delete error can mean Redis deletion succeeded but publishing failed. Do not repeat the source transaction on that basis. `Disabled(true)` runs the loader on every read and stores nothing, with the same JSON round trip, while `Delete` still invalidates shared data. `Close` stops cache-owned work without closing the application pool; later calls return `ErrClosed`. A user loader that ignores its context cannot be forcibly stopped.
 
@@ -100,10 +100,10 @@ go test -tags=integration -race -count=1 ./...
 
 ## Benchmarks
 
-`BenchmarkL1` measures cached reads of 1 KiB and 10 KiB nested Go and Protobuf values. `BenchmarkL1Parallel` measures concurrent strict reads with `OnRead` set. `BenchmarkEncodeRecord` measures encoding nested Go values. The integration benchmarks also measure Redis hits, cold bursts, simulated failures and timeouts. They report Redis operations and source loads alongside timing and allocations.
+`BenchmarkLocal` measures cached reads of 1 KiB and 10 KiB nested Go and Protobuf values. `BenchmarkLocalParallel` measures concurrent strict reads with `OnRead` set. `BenchmarkEncodeRecord` measures encoding nested Go values. The integration benchmarks also measure Redis hits, cold bursts, simulated failures and timeouts. They report Redis operations and source loads alongside timing and allocations.
 
 ```sh
-go test -tags=integration -run '^$' -bench '^Benchmark(L1|L1Parallel|EncodeRecord|ColdBatch|Fault|Timeout|RedisHit)$' -benchmem -benchtime=200ms -count=5 ./...
+go test -tags=integration -run '^$' -bench '^Benchmark(Local|LocalParallel|EncodeRecord|ColdBatch|Fault|Timeout|RedisHit)$' -benchmem -benchtime=200ms -count=5 ./...
 ```
 
 These measurements do not establish production capacity. See [DESIGN.md](DESIGN.md) for failure and invalidation boundaries.

@@ -10,6 +10,9 @@ import (
 // entryOverhead is the measured approximate fixed cost of an entry in bytes.
 const entryOverhead = 200
 
+// localRecheckInterval is how long a TTL 0 value is served locally before Redis is read again.
+const localRecheckInterval = time.Minute
+
 // LocalEntry describes one usable local entry.
 type LocalEntry struct {
 	Key   string
@@ -18,8 +21,8 @@ type LocalEntry struct {
 
 // LocalStats is a snapshot of the local tier.
 type LocalStats struct {
-	Entries []LocalEntry
-	Evicted uint64 // entries still fresh when the size limit removed them
+	Entries      []LocalEntry
+	EvictedFresh uint64 // entries still fresh when the size limit removed them
 }
 
 type entry struct {
@@ -31,24 +34,26 @@ type entry struct {
 func (e *entry) fresh(now time.Time) bool  { return e.freshUntil.IsZero() || now.Before(e.freshUntil) }
 func (e *entry) usable(now time.Time) bool { return e.serveUntil.IsZero() || now.Before(e.serveUntil) }
 
-type localItem struct {
+type lruItem struct {
 	key   string
-	value *entry
+	entry *entry
 	cost  int64
 }
 
-// local is an LRU bounded by the estimated cost of its entries.
-type local struct {
-	mu        sync.Mutex
-	entries   map[string]*list.Element
-	order     list.List
-	used, max int64
-	evicted   uint64
+// lru is an LRU bounded by the estimated cost of its entries.
+type lru struct {
+	mu                  sync.Mutex
+	entries             map[string]*list.Element
+	order               list.List
+	usedBytes, maxBytes int64
+	evictedFresh        uint64
 }
 
-func newLocal(max int64) *local { return &local{max: max, entries: make(map[string]*list.Element)} }
+func newLRU(maxBytes int64) *lru {
+	return &lru{maxBytes: maxBytes, entries: make(map[string]*list.Element)}
+}
 
-func (l *local) get(key string) *entry {
+func (l *lru) get(key string) *entry {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	el := l.entries[key]
@@ -56,38 +61,38 @@ func (l *local) get(key string) *entry {
 		return nil
 	}
 	l.order.MoveToFront(el)
-	return el.Value.(*localItem).value
+	return el.Value.(*lruItem).entry
 }
 
-func (l *local) set(key string, e *entry) {
+func (l *lru) set(key string, e *entry) {
 	cost := int64(len(key) + e.size + entryOverhead)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if old := l.entries[key]; old != nil {
 		l.remove(old)
 	}
-	if cost > l.max {
+	if cost > l.maxBytes {
 		return
 	}
-	l.entries[key] = l.order.PushFront(&localItem{key: key, value: e, cost: cost})
-	l.used += cost
-	for l.used > l.max {
+	l.entries[key] = l.order.PushFront(&lruItem{key: key, entry: e, cost: cost})
+	l.usedBytes += cost
+	for l.usedBytes > l.maxBytes {
 		oldest := l.order.Back()
-		if oldest.Value.(*localItem).value.fresh(time.Now()) {
-			l.evicted++
+		if oldest.Value.(*lruItem).entry.fresh(time.Now()) {
+			l.evictedFresh++
 		}
 		l.remove(oldest)
 	}
 }
 
-func (l *local) remove(el *list.Element) {
-	it := el.Value.(*localItem)
-	delete(l.entries, it.key)
+func (l *lru) remove(el *list.Element) {
+	item := el.Value.(*lruItem)
+	delete(l.entries, item.key)
 	l.order.Remove(el)
-	l.used -= it.cost
+	l.usedBytes -= item.cost
 }
 
-func (l *local) delete(key string) {
+func (l *lru) delete(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if el := l.entries[key]; el != nil {
@@ -95,20 +100,20 @@ func (l *local) delete(key string) {
 	}
 }
 
-func (l *local) clear() {
+func (l *lru) clear() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.entries = make(map[string]*list.Element)
 	l.order.Init()
-	l.used = 0
+	l.usedBytes = 0
 }
 
-func (l *local) stats(prefix string) LocalStats {
+func (l *lru) stats(prefix string) LocalStats {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now, result := time.Now(), LocalStats{Evicted: l.evicted}
+	now, result := time.Now(), LocalStats{EvictedFresh: l.evictedFresh}
 	for el := l.order.Front(); el != nil; el = el.Next() {
-		if item := el.Value.(*localItem); item.value.usable(now) {
+		if item := el.Value.(*lruItem); item.entry.usable(now) {
 			result.Entries = append(result.Entries, LocalEntry{Key: strings.TrimPrefix(item.key, prefix), Bytes: item.cost})
 		}
 	}

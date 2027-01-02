@@ -17,21 +17,21 @@ type benchSample struct {
 	Nested map[string][]string
 }
 
-// BenchmarkL1 measures cached Get calls.
-func BenchmarkL1(b *testing.B) {
+// BenchmarkLocal measures cached Get calls.
+func BenchmarkLocal(b *testing.B) {
 	for _, size := range []int{1024, 10240} {
 		b.Run(fmt.Sprintf("json/%d", size), func(b *testing.B) {
-			benchmarkL1(b, benchSample{Name: "sample", Nested: map[string][]string{"value": {strings.Repeat("a", size)}}}, size)
+			benchmarkLocal(b, benchSample{Name: "sample", Nested: map[string][]string{"value": {strings.Repeat("a", size)}}}, size)
 		})
 		b.Run(fmt.Sprintf("proto/%d", size), func(b *testing.B) {
 			message, _ := structpb.NewStruct(map[string]any{"value": strings.Repeat("a", size)})
-			benchmarkL1(b, message, size)
+			benchmarkLocal(b, message, size)
 		})
 	}
 }
 
-func benchmarkL1[T any](b *testing.B, value T, size int) {
-	c, _ := newTestClient(b)
+func benchmarkLocal[T any](b *testing.B, value T, size int) {
+	c, _ := newTestCache(b)
 	defer c.Close()
 	c.local.set(c.redisKey("item"), &entry{value: &value, size: size, freshUntil: time.Now().Add(time.Hour), serveUntil: time.Now().Add(time.Hour)})
 	loader := func(context.Context) (T, error) { panic("unexpected load") }
@@ -46,7 +46,7 @@ func benchmarkL1[T any](b *testing.B, value T, size int) {
 
 // BenchmarkFault measures immediate Redis failure and source fallback.
 func BenchmarkFault(b *testing.B) {
-	c, s := newTestClient(b)
+	c, s := newTestCache(b)
 	defer c.Close()
 	s.fail = true
 	var loads atomic.Int64
@@ -70,7 +70,7 @@ func BenchmarkFault(b *testing.B) {
 
 // BenchmarkColdBatch measures one eight-caller cold burst per iteration.
 func BenchmarkColdBatch(b *testing.B) {
-	c, s := newTestClient(b)
+	c, s := newTestCache(b)
 	defer c.Close()
 	var loads atomic.Int64
 	var workers sync.WaitGroup
@@ -130,7 +130,7 @@ func (c timeoutConn) DoContext(ctx context.Context, _ string, _ ...any) (any, er
 
 // BenchmarkTimeout measures fallback after the fixed Redis command timeout.
 func BenchmarkTimeout(b *testing.B) {
-	c, s := newTestClient(b)
+	c, s := newTestCache(b)
 	defer c.Close()
 	c.rdb = fakeClient(b, timeoutConn{fakeConn{s}}.DoContext)
 	var loads atomic.Int64
@@ -148,9 +148,9 @@ func BenchmarkTimeout(b *testing.B) {
 	b.ReportMetric(float64(loads.Load())/float64(b.N), "source/op")
 }
 
-// BenchmarkL1Parallel measures strict concurrent local reads with OnRead set.
-func BenchmarkL1Parallel(b *testing.B) {
-	c, _ := newTestClient(b)
+// BenchmarkLocalParallel measures strict concurrent local reads with OnRead set.
+func BenchmarkLocalParallel(b *testing.B) {
+	c, _ := newTestCache(b)
 	defer c.Close()
 	c.options.onRead = func(string, Source, bool) {}
 	sample := benchSample{Name: "sample", Nested: map[string][]string{"value": {strings.Repeat("a", 1024)}}}

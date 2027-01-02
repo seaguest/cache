@@ -9,19 +9,17 @@ import (
 
 func (c *Cache) watchInvalidations() {
 	for {
-		select {
-		case <-c.workCtx.Done():
+		if c.ctx.Err() != nil {
 			return
-		default:
 		}
-		ps := c.rdb.Subscribe(c.workCtx, c.deleteChannel())
+		ps := c.rdb.Subscribe(c.ctx, c.deleteChannel())
 		finished := make(chan struct{})
 		go func() {
 			ticker := time.NewTicker(10 * time.Second)
 			defer ticker.Stop()
 			for {
 				select {
-				case <-c.workCtx.Done():
+				case <-c.ctx.Done():
 					_ = ps.Close()
 					return
 				case <-finished:
@@ -34,15 +32,13 @@ func (c *Cache) watchInvalidations() {
 		err := c.receiveInvalidations(ps)
 		close(finished)
 		_ = ps.Close()
-		select {
-		case <-c.workCtx.Done():
+		if c.ctx.Err() != nil {
 			return
-		default:
 		}
 		c.report("subscribe", err)
 		timer := time.NewTimer(time.Second)
 		select {
-		case <-c.workCtx.Done():
+		case <-c.ctx.Done():
 			timer.Stop()
 			return
 		case <-timer.C:
@@ -61,7 +57,7 @@ func (c *Cache) receiveInvalidations(ps *redis.PubSub) error {
 			if v.Kind == "subscribe" {
 				c.mu.Lock()
 				c.local.clear()
-				clear(c.calls)
+				clear(c.flights)
 				c.mu.Unlock()
 			}
 		case *redis.Message:

@@ -114,11 +114,11 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, 
 		return int64(1), nil
 	case "EVAL":
 		switch args[0].(string) {
-		case redisReadScript:
+		case readScript:
 			s.reads++
 			v, ttl := get(args[2].(string))
 			return []any{v, ttl}, nil
-		case redisClaimScript:
+		case claimScript:
 			key, mk := args[2].(string), args[3].(string)
 			id := args[4].(string)
 			v, _ := get(mk)
@@ -128,7 +128,7 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, 
 			m, _ := get(mk)
 			data, ttl := get(key)
 			return []any{m, data, ttl}, nil
-		case redisFillScript:
+		case fillScript:
 			if s.failSet {
 				return nil, errors.New("write unavailable")
 			}
@@ -154,23 +154,23 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, 
 	}
 	return nil, fmt.Errorf("unsupported %s", cmd)
 }
-func newTestClient(tb testing.TB) (*Cache, *fakeStore) {
+func newTestCache(tb testing.TB) (*Cache, *fakeStore) {
 	s := &fakeStore{data: map[string]fakeValue{}}
-	workCtx, cancelWork := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
 	opts := options{namespace: "test", redisTTLFactor: 4, loadTimeout: 10 * time.Second, onError: func(context.Context, error) {}}
-	c := &Cache{workCtx: workCtx, cancelWork: cancelWork, rdb: fakeClient(tb, fakeConn{s}.DoContext), options: opts, local: newLocal(64 << 20), calls: map[string]*call{}}
+	c := &Cache{ctx: ctx, cancel: cancel, rdb: fakeClient(tb, fakeConn{s}.DoContext), options: opts, local: newLRU(64 << 20), flights: map[string]*flight{}}
 	return c, s
 }
 
 // newPeer returns another client that shares store.
 func newPeer(tb testing.TB, store *fakeStore) *Cache {
-	c, _ := newTestClient(tb)
+	c, _ := newTestCache(tb)
 	c.rdb = fakeClient(tb, fakeConn{store}.DoContext)
 	return c
 }
 func waitFill(c *Cache, key string) {
-	if call := inFlight(c, key); call != nil {
-		<-call.done
+	if f := inFlight(c, key); f != nil {
+		<-f.done
 	}
 }
 
@@ -180,7 +180,7 @@ type sample struct {
 }
 
 func TestReadThroughAndIsolation(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	var loads atomic.Int32
 	loader := func(context.Context) (*sample, error) {
@@ -200,7 +200,7 @@ func TestReadThroughAndIsolation(t *testing.T) {
 	}
 }
 func TestDeleteFencesLateLoad(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	started, release := make(chan struct{}), make(chan struct{})
 	done := make(chan error, 1)
@@ -223,14 +223,14 @@ func TestDeleteFencesLateLoad(t *testing.T) {
 	}
 }
 func TestFailureUsesLocal(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
 	s.fail = true
 	mustGet(t, c, "k", value("ok"))
 	mustGet(t, c, "k", unexpected[string])
 }
 func TestProtoIsolation(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	p, _ := structpb.NewStruct(map[string]any{"nested": map[string]any{"n": "original"}})
 	first := mustGet(t, c, "proto", value(p))
@@ -249,28 +249,28 @@ func TestProtoIsolation(t *testing.T) {
 func (c fakeConn) ReceiveContext(context.Context) (any, error) { return nil, nil }
 
 func TestStaleWaiterRespectsDeadlineAndErrorPrecedence(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	old := staleEntry("old")
-	w := newCall(reflect.TypeFor[string]())
-	w.offerStale(old, Local)
-	w.finish(nil, Local, errors.New("source down"))
-	if got, source, stale, err := c.wait(context.Background(), w, true); err != nil || got != old || source != Local || !stale {
+	f := newFlight(reflect.TypeFor[string]())
+	f.offerStale(old, SourceLocal)
+	f.finish(nil, SourceLocal, errors.New("source down"))
+	if got, source, stale, err := c.wait(context.Background(), f, true); err != nil || got != old || source != SourceLocal || !stale {
 		t.Fatalf("usable stale = %v, %v", got, err)
 	}
 	old.serveUntil = time.Now().Add(-time.Second)
-	if _, _, _, err := c.wait(context.Background(), w, true); err == nil || err.Error() != "source down" {
+	if _, _, _, err := c.wait(context.Background(), f, true); err == nil || err.Error() != "source down" {
 		t.Fatalf("expired stale error %v", err)
 	}
 	old.serveUntil = time.Now().Add(time.Minute)
-	w.result, w.source, w.err = &entry{value: new("new")}, Loader, nil
-	if got, source, stale, err := c.wait(context.Background(), w, true); err != nil || got != w.result || source != Loader || stale {
+	f.result, f.source, f.err = &entry{value: new("new")}, SourceLoader, nil
+	if got, source, stale, err := c.wait(context.Background(), f, true); err != nil || got != f.result || source != SourceLoader || stale {
 		t.Fatalf("fresh result = %v, %v", got, err)
 	}
 }
 
 func TestFillDeadlineIncludesConnectionWait(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
 	key := c.redisKey("deadline")
 	s.data[markerKey(key)] = fakeValue{data: []byte("id"), expires: time.Now().Add(time.Hour)}
@@ -301,7 +301,7 @@ func TestFillDeadlineIncludesConnectionWait(t *testing.T) {
 	}
 }
 func TestDeleteCanceledOrClosedDoesNotAcquire(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	var gets atomic.Int32
 	c.rdb = fakeClient(t, func(context.Context, string, ...any) (any, error) { gets.Add(1); return nil, errors.New("unexpected") })
 	ctx, cancel := context.WithCancel(context.Background())
@@ -322,7 +322,7 @@ func TestDeleteCanceledOrClosedDoesNotAcquire(t *testing.T) {
 }
 
 func TestProtoExplicitNullPointerOnRedis(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	load := value(structpb.NewNullValue())
 	mustGet(t, c, "nullptrproto", load)
@@ -336,7 +336,7 @@ func TestProtoExplicitNullPointerOnRedis(t *testing.T) {
 	}
 }
 func TestNilProtoPointerIsDistinctFromExplicitNull(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
 	var nilMessage *structpb.Value
 	for i := range 3 {
@@ -359,7 +359,7 @@ func TestNilProtoPointerIsDistinctFromExplicitNull(t *testing.T) {
 	}
 }
 func TestOrdinaryNilUsesDiscriminator(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
 	var empty []string
 	mustGet(t, c, "nil-list", value(empty))
@@ -376,7 +376,7 @@ func TestOrdinaryNilUsesDiscriminator(t *testing.T) {
 }
 
 func TestMixedPoliciesShareRefresh(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
 	s.data[c.redisKey("mixed")] = staleRecord("old")
 	started, release := make(chan struct{}), make(chan struct{})
@@ -401,7 +401,7 @@ func TestMixedPoliciesShareRefresh(t *testing.T) {
 	}
 }
 func TestCloseDetachesBlockedLoader(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	started, release, canceled := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	returned := make(chan error, 1)
 	go func() {
@@ -415,7 +415,7 @@ func TestCloseDetachesBlockedLoader(t *testing.T) {
 		returned <- err
 	}()
 	<-started
-	work := inFlight(c, "k")
+	f := inFlight(c, "k")
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -426,7 +426,7 @@ func TestCloseDetachesBlockedLoader(t *testing.T) {
 		t.Fatal("Close did not cancel the loader", err)
 	}
 	close(release)
-	<-work.done
+	<-f.done
 	if c.local.get(c.redisKey("k")) != nil {
 		t.Fatal("closed client installed late value")
 	}
@@ -448,7 +448,7 @@ func TestInvalidRecordAndTypeMismatch(t *testing.T) {
 		{"incompatible", []byte(fmt.Sprintf(`{"value":{"Name":"other"},"fresh_until":%d}`, time.Now().Add(time.Minute).UnixMilli())), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, s := newTestClient(t)
+			c, s := newTestCache(t)
 			defer c.Close()
 			key := c.redisKey("key")
 			s.data[key] = fakeValue{data: tc.body, expires: time.Now().Add(time.Minute)}
@@ -521,7 +521,7 @@ func TestDecodeDeadlineAndZeroTTL(t *testing.T) {
 	}
 }
 func TestOversizedReplacementRemovesOldEntry(t *testing.T) {
-	l := newLocal(1000)
+	l := newLRU(1000)
 	l.set("same", &entry{value: "old", size: 1})
 	l.set("other", &entry{value: "keep", size: 1})
 	l.set("same", &entry{value: "huge", size: 1000})
@@ -531,7 +531,7 @@ func TestOversizedReplacementRemovesOldEntry(t *testing.T) {
 }
 
 func TestOneClientMultipleTypesAndTenants(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	first := mustGet(t, c, "tenant-a:profile", value("Ada"))
 	second := mustGet(t, c, "tenant-b:balance", value(42))
@@ -540,7 +540,7 @@ func TestOneClientMultipleTypesAndTenants(t *testing.T) {
 	}
 }
 func TestSnapshotDoesNotRetainLoaderObject(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	source := &sample{Name: "first", Values: map[string][]int{"x": {1}}}
 	mustGet(t, c, "k", value(source))
@@ -551,7 +551,7 @@ func TestSnapshotDoesNotRetainLoaderObject(t *testing.T) {
 }
 
 func TestMixedPoliciesDefaultFirst(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
 	s.data[c.redisKey("mixed-default")] = staleRecord("old")
 	started, release := make(chan struct{}), make(chan struct{})
@@ -590,7 +590,7 @@ func (c *signalingContext) Done() <-chan struct{} {
 
 func TestRedisFailureAndWriteFailureRemainAvailable(t *testing.T) {
 	t.Run("read-failure", func(t *testing.T) {
-		c, s := newTestClient(t)
+		c, s := newTestCache(t)
 		defer c.Close()
 		s.fail = true
 		var reports atomic.Int32
@@ -609,7 +609,7 @@ func TestRedisFailureAndWriteFailureRemainAvailable(t *testing.T) {
 		}
 	})
 	t.Run("write-failure", func(t *testing.T) {
-		c, s := newTestClient(t)
+		c, s := newTestCache(t)
 		defer c.Close()
 		s.failSet = true
 		var reports atomic.Int32
@@ -624,7 +624,7 @@ func TestRedisFailureAndWriteFailureRemainAvailable(t *testing.T) {
 }
 
 func TestOutageRepeatedFreshnessWindows(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
 	s.fail = true
 	var count atomic.Int32
@@ -646,7 +646,7 @@ func TestOutageRepeatedFreshnessWindows(t *testing.T) {
 	}
 }
 func TestLoaderPanicEndsFlightAndNextReadRecovers(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	_, err := c.Get(context.Background(), "k", time.Minute, func(context.Context) (string, error) { panic("broken") })
 	if err == nil {
@@ -662,7 +662,7 @@ type customValue struct{ Value string }
 
 func (v *customValue) DeepCopy() any { return &customValue{Value: v.Value} }
 func TestCustomCopyAndEncodingFailure(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	source := &customValue{Value: "original"}
 	mustGet(t, c, "custom", value(source))
@@ -681,7 +681,7 @@ func TestCustomCopyAndEncodingFailure(t *testing.T) {
 }
 
 func TestLocalStaleRefreshesFromFreshRedis(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
 	key := c.redisKey("item")
 	c.local.set(key, staleEntry("old"))
@@ -694,7 +694,7 @@ func TestLocalStaleRefreshesFromFreshRedis(t *testing.T) {
 	}
 }
 func TestZeroTTLRechecksRedisAndFactorOne(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
 	var loads atomic.Int32
 	load := func(context.Context) (string, error) { loads.Add(1); return "value", nil }
@@ -728,7 +728,7 @@ func TestZeroTTLRechecksRedisAndFactorOne(t *testing.T) {
 func TestDeleteFailurePreservesResultBoundary(t *testing.T) {
 	for _, publishFailure := range []bool{false, true} {
 		t.Run(fmt.Sprintf("publish=%v", publishFailure), func(t *testing.T) {
-			c, s := newTestClient(t)
+			c, s := newTestCache(t)
 			defer c.Close()
 			key := c.redisKey("k")
 			s.data[key] = fakeValue{data: []byte("old")}
@@ -752,7 +752,7 @@ func TestDeleteFailurePreservesResultBoundary(t *testing.T) {
 	}
 }
 func TestCloseWhileConnectionAcquisitionBlocked(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	entered, release := make(chan struct{}), make(chan struct{})
 	c.rdb = fakeClient(t, func(ctx context.Context, cmd string, args ...any) (any, error) {
 		close(entered)
@@ -768,13 +768,13 @@ func TestCloseWhileConnectionAcquisitionBlocked(t *testing.T) {
 		result <- err
 	}()
 	<-entered
-	work := inFlight(c, "k")
+	f := inFlight(c, "k")
 	c.Close()
 	if !errors.Is(<-result, ErrClosed) {
 		t.Fatal("waiter did not close")
 	}
 	close(release)
-	<-work.done
+	<-f.done
 	s.mu.Lock()
 	calls := s.calls
 	s.mu.Unlock()
@@ -784,7 +784,7 @@ func TestCloseWhileConnectionAcquisitionBlocked(t *testing.T) {
 }
 
 func TestConcurrentWaitersHaveIndependentSnapshots(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	started, release := make(chan struct{}), make(chan struct{})
 	source := &sample{Name: "original", Values: map[string][]int{"n": {1}}}
@@ -823,7 +823,7 @@ func TestConcurrentWaitersHaveIndependentSnapshots(t *testing.T) {
 type cyclicValue struct{ Next *cyclicValue }
 
 func TestCyclicSourceReturnsEncodingError(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	source := &cyclicValue{}
 	source.Next = source
@@ -835,7 +835,7 @@ func TestCyclicSourceReturnsEncodingError(t *testing.T) {
 func TestFillMarkerLongLoadAndExpiry(t *testing.T) {
 	for _, expired := range []bool{false, true} {
 		t.Run(fmt.Sprintf("expired=%v", expired), func(t *testing.T) {
-			c, s := newTestClient(t)
+			c, s := newTestCache(t)
 			defer c.Close()
 			started, release := make(chan struct{}), make(chan struct{})
 			result := make(chan error, 1)
@@ -844,7 +844,7 @@ func TestFillMarkerLongLoadAndExpiry(t *testing.T) {
 				result <- err
 			}()
 			<-started
-			work := inFlight(c, "slow")
+			f := inFlight(c, "slow")
 			marker := markerKey(c.redisKey("slow"))
 			s.mu.Lock()
 			v, ok := s.data[marker]
@@ -864,7 +864,7 @@ func TestFillMarkerLongLoadAndExpiry(t *testing.T) {
 			if err := <-result; err != nil {
 				t.Fatal(err)
 			}
-			<-work.done
+			<-f.done
 			s.mu.Lock()
 			_, stored := s.data[c.redisKey("slow")]
 			s.mu.Unlock()
@@ -877,9 +877,9 @@ func TestFillMarkerLongLoadAndExpiry(t *testing.T) {
 }
 
 func TestLocalLRUCapacityAndReload(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
-	c.local.max = 1000
+	c.local.maxBytes = 1000
 	fresh, expired := time.Now().Add(time.Hour), time.Now().Add(-time.Second)
 	put := func(k string, freshUntil time.Time) {
 		c.local.set(c.redisKey(k), &entry{value: &k, size: 200, freshUntil: freshUntil, serveUntil: fresh})
@@ -894,14 +894,14 @@ func TestLocalLRUCapacityAndReload(t *testing.T) {
 		t.Fatal("wrong eviction")
 	}
 	cost := int64(len("test:a") + 200 + entryOverhead)
-	want := LocalStats{Entries: []LocalEntry{{"c", cost}, {"a", cost}}, Evicted: 1}
+	want := LocalStats{Entries: []LocalEntry{{"c", cost}, {"a", cost}}, EvictedFresh: 1}
 	if got := c.LocalStats(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("stats=%+v", got)
 	}
 	// Evicting an entry that is no longer fresh is not counted.
 	c.local.get(c.redisKey("a"))
 	put("d", fresh)
-	if got := c.LocalStats(); got.Evicted != 1 || c.local.get(c.redisKey("c")) != nil {
+	if got := c.LocalStats(); got.EvictedFresh != 1 || c.local.get(c.redisKey("c")) != nil {
 		t.Fatalf("stats=%+v", got)
 	}
 	c.local.get(c.redisKey("a")).serveUntil = expired
@@ -919,7 +919,7 @@ func TestLocalLRUCapacityAndReload(t *testing.T) {
 }
 
 func TestFirstWaiterCancellationKeepsSharedLoad(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	started, release := make(chan struct{}), make(chan struct{})
 	type tag struct{}
@@ -957,12 +957,12 @@ func TestFirstWaiterCancellationKeepsSharedLoad(t *testing.T) {
 }
 
 func TestCompletedFailedLoadIsNotReused(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
-	old := newCall(reflect.TypeFor[string]())
-	old.finish(nil, Local, errors.New("previous failure"))
+	old := newFlight(reflect.TypeFor[string]())
+	old.finish(nil, SourceLocal, errors.New("previous failure"))
 	c.mu.Lock()
-	c.calls[c.redisKey("k")] = old
+	c.flights[c.redisKey("k")] = old
 	c.mu.Unlock()
 	var calls atomic.Int32
 	got := mustGet(t, c, "k", func(context.Context) (string, error) { calls.Add(1); return "recovered", nil })
@@ -993,7 +993,7 @@ func TestDeleteSeparateBudgetsAndCallerDeadline(t *testing.T) {
 		{"separate", 0, false}, {"caller_deadline", 110 * time.Millisecond, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, _ := newTestClient(t)
+			c, _ := newTestCache(t)
 			defer c.Close()
 			var calls atomic.Int32
 			c.rdb = fakeClient(t, func(ctx context.Context, cmd string, args ...any) (any, error) {
@@ -1057,11 +1057,11 @@ type collectionsValue struct {
 	NilMap, EmptyMap   map[string]int
 }
 
-// checkReadPaths compares the first read, the L1 hit, a second client's Redis
-// hit and that client's L1 hit with want.
+// checkReadPaths compares the first read, the local hit, a second client's Redis
+// hit and that client's local hit with want.
 func checkReadPaths[T any](t *testing.T, load func() T, view func(*T) any, want any) {
 	t.Helper()
-	writer, store := newTestClient(t)
+	writer, store := newTestCache(t)
 	defer writer.Close()
 	reader := newPeer(t, store)
 	defer reader.Close()
@@ -1135,7 +1135,7 @@ func TestEveryReadPathReturnsSameContent(t *testing.T) {
 }
 
 func TestUndecodableValueIsNotStored(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
 	// An interface field encodes, but JSON cannot decode into it.
 	type holder struct{ Value fmt.Stringer }
@@ -1158,7 +1158,7 @@ func TestUndecodableValueIsNotStored(t *testing.T) {
 }
 
 func TestMutationDuringReadsAndDeletes(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	ctx := context.Background()
 	var workers sync.WaitGroup
@@ -1192,10 +1192,10 @@ func TestMutationDuringReadsAndDeletes(t *testing.T) {
 	workers.Wait()
 }
 
-func inFlight(c *Cache, key string) *call {
+func inFlight(c *Cache, key string) *flight {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.calls[c.redisKey(key)]
+	return c.flights[c.redisKey(key)]
 }
 
 // value returns a loader of v.
@@ -1233,7 +1233,7 @@ func staleEntry(value string) *entry {
 }
 
 func TestCanceledWaiterGetsNothing(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	start, release := make(chan struct{}), make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1256,7 +1256,7 @@ func TestCanceledWaiterGetsNothing(t *testing.T) {
 }
 
 func TestNilSliceOnEveryPath(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	var empty []string
 	for i := range 3 {
@@ -1270,7 +1270,7 @@ func TestNilSliceOnEveryPath(t *testing.T) {
 }
 
 func TestInvalidTTLAndLoader(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	for _, ttl := range []time.Duration{-time.Second, time.Millisecond} {
 		if _, err := c.Get(context.Background(), "k", ttl, value("value")); !errors.Is(err, ErrInvalidTTL) {
@@ -1284,9 +1284,9 @@ func TestInvalidTTLAndLoader(t *testing.T) {
 }
 
 func TestZeroLocalLimitStoresNothing(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
-	c.local.max = 0
+	c.local.maxBytes = 0
 	mustGet(t, c, "k", value("v"))
 	if got := mustGet(t, c, "k", unexpected[string]); got != "v" || s.reads != 2 || len(c.LocalStats().Entries) != 0 {
 		t.Fatalf("got=%q reads=%d", got, s.reads)
@@ -1294,7 +1294,7 @@ func TestZeroLocalLimitStoresNothing(t *testing.T) {
 }
 
 func TestBackgroundRefreshSurvivesCallerCancel(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	c.local.set(c.redisKey("k"), staleEntry("old"))
 	release := make(chan struct{})
@@ -1307,16 +1307,16 @@ func TestBackgroundRefreshSurvivesCallerCancel(t *testing.T) {
 		t.Fatalf("got=%q err=%v", got, err)
 	}
 	cancel()
-	work := inFlight(c, "k")
+	f := inFlight(c, "k")
 	close(release)
-	<-work.done
+	<-f.done
 	if got := mustGet(t, c, "k", unexpected[string]); got != "new" {
 		t.Fatalf("got=%q", got)
 	}
 }
 
 func TestLoadTimeout(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	c.options.loadTimeout = 10 * time.Millisecond
 	_, err := c.Get(context.Background(), "k", time.Minute, func(ctx context.Context) (string, error) {
@@ -1339,7 +1339,7 @@ func TestDisabledReturnsSameContentAsEnabled(t *testing.T) {
 		Hidden string `json:"-"`
 		Number any
 	}
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
 	disabled := New(c.rdb, 1<<20, Disabled(true))
 	defer disabled.Close()
@@ -1359,7 +1359,7 @@ func TestDisabledReturnsSameContentAsEnabled(t *testing.T) {
 }
 
 func TestWrongTypeReadDoesNotBreakRightType(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	mustGet(t, c, "k", value("text"))
 	if _, err := c.Get(context.Background(), "k", time.Minute, unexpected[int]); err == nil {
@@ -1370,7 +1370,7 @@ func TestWrongTypeReadDoesNotBreakRightType(t *testing.T) {
 		t.Fatalf("got=%q", got)
 	}
 
-	// A call in flight for another type is replaced, not joined.
+	// A load in flight for another type is replaced, not joined.
 	started, release := make(chan struct{}), make(chan struct{})
 	first := make(chan error, 1)
 	go func() {
@@ -1391,7 +1391,7 @@ func TestWrongTypeReadDoesNotBreakRightType(t *testing.T) {
 }
 
 func TestOnReadSourceAndStale(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
 	var reads []string
 	c.options.onRead = func(key string, source Source, stale bool) {
@@ -1424,7 +1424,7 @@ func TestOnReadSourceAndStale(t *testing.T) {
 }
 
 func TestLoaderErrorReportedOnlyWithStaleValue(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	reports := make(chan error, 4)
 	c.options.onError = func(_ context.Context, err error) { reports <- err }
@@ -1448,7 +1448,7 @@ func TestLoaderErrorReportedOnlyWithStaleValue(t *testing.T) {
 
 // Records are shared with other versions during a rollout.
 func TestRedisRecordBytes(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
 	check := func(key, want string, get func() error) {
 		t.Helper()
@@ -1478,7 +1478,7 @@ func TestRedisRecordBytes(t *testing.T) {
 }
 
 func TestForeignMarkerRejectsFill(t *testing.T) {
-	c, s := newTestClient(t)
+	c, s := newTestCache(t)
 	defer c.Close()
 	key := c.redisKey("k")
 	s.data[markerKey(key)] = fakeValue{data: []byte("other")}
@@ -1490,7 +1490,7 @@ func TestForeignMarkerRejectsFill(t *testing.T) {
 func TestAllowStalePerRead(t *testing.T) {
 	for _, allow := range []bool{false, true} {
 		t.Run(fmt.Sprint(allow), func(t *testing.T) {
-			c, _ := newTestClient(t)
+			c, _ := newTestCache(t)
 			defer c.Close()
 			c.local.set(c.redisKey("key"), staleEntry("stale"))
 			started, release := make(chan struct{}), make(chan struct{})
@@ -1525,7 +1525,7 @@ func TestAllowStalePerRead(t *testing.T) {
 }
 
 func TestNilSurvivesTypeChanges(t *testing.T) {
-	writer, store := newTestClient(t)
+	writer, store := newTestCache(t)
 	defer writer.Close()
 	mustGet(t, writer, "shape", value[*sample](nil))
 	reader := newPeer(t, store)
@@ -1556,7 +1556,7 @@ func checkNilRead[T any](t *testing.T, c *Cache, store *fakeStore, zero func(T) 
 }
 
 func TestBusyLoadsDoNotDelayOtherKeys(t *testing.T) {
-	c, _ := newTestClient(t)
+	c, _ := newTestCache(t)
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -1570,7 +1570,7 @@ func TestBusyLoadsDoNotDelayOtherKeys(t *testing.T) {
 		return "unused", nil
 	}
 	for i := range busy {
-		c.startCall(ctx, c.redisKey(fmt.Sprintf("busy-%d", i)), time.Minute, block, false)
+		c.startFlight(ctx, c.redisKey(fmt.Sprintf("busy-%d", i)), time.Minute, block, false)
 	}
 	for range busy {
 		select {

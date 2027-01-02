@@ -28,22 +28,22 @@ type Source int
 
 // The sources of a returned value.
 const (
-	Local Source = iota
-	Redis
-	Loader
+	SourceLocal Source = iota
+	SourceRedis
+	SourceLoader
 )
 
 func (s Source) String() string { return [...]string{"local", "redis", "loader"}[s] }
 
 // Cache is a read-through cache with shared invalidation.
 type Cache struct {
-	options    options
-	rdb        *redis.Client
-	workCtx    context.Context // canceled by Close
-	cancelWork context.CancelFunc
-	local      *local
-	mu         sync.Mutex
-	calls      map[string]*call
+	options options
+	rdb     *redis.Client
+	ctx     context.Context // canceled by Close
+	cancel  context.CancelFunc
+	local   *lru
+	mu      sync.Mutex
+	flights map[string]*flight
 }
 
 // New constructs a cache whose local tier holds about localMaxBytes. The caller
@@ -56,13 +56,13 @@ func New(rdb *redis.Client, localMaxBytes int64, opts ...Option) *Cache {
 	o.namespace = cmp.Or(o.namespace, "default")
 	o.redisTTLFactor = cmp.Or(o.redisTTLFactor, 4)
 	if o.redisTTLFactor < 1 {
-		panic("RedisTTLFactor must be positive")
+		panic("cache: RedisTTLFactor must be positive")
 	}
 	if o.loadTimeout <= 0 {
-		panic("LoadTimeout must be positive")
+		panic("cache: LoadTimeout must be positive")
 	}
 	if rdb == nil {
-		panic("Redis client is nil")
+		panic("cache: Redis client is nil")
 	}
 	timeout := redisTimeout
 	for _, configured := range []time.Duration{rdb.Options().ReadTimeout, rdb.Options().WriteTimeout} {
@@ -73,8 +73,8 @@ func New(rdb *redis.Client, localMaxBytes int64, opts ...Option) *Cache {
 	if !rdb.Options().ContextTimeoutEnabled {
 		rdb = rdb.WithTimeout(timeout)
 	}
-	workCtx, cancelWork := context.WithCancel(context.Background())
-	c := &Cache{options: o, rdb: rdb, workCtx: workCtx, cancelWork: cancelWork, local: newLocal(localMaxBytes), calls: make(map[string]*call)}
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Cache{options: o, rdb: rdb, ctx: ctx, cancel: cancel, local: newLRU(localMaxBytes), flights: make(map[string]*flight)}
 	if !o.disabled {
 		go c.watchInvalidations()
 	}
@@ -85,19 +85,10 @@ func New(rdb *redis.Client, localMaxBytes int64, opts ...Option) *Cache {
 func (c *Cache) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.cancelWork()
-	clear(c.calls)
+	c.cancel()
+	clear(c.flights)
 	c.local.clear()
 	return nil
-}
-
-func (c *Cache) closed() bool {
-	select {
-	case <-c.workCtx.Done():
-		return true
-	default:
-		return false
-	}
 }
 
 func (c *Cache) redisKey(key string) string { return c.options.namespace + ":" + key }
@@ -116,19 +107,19 @@ func (c *Cache) Get[T any](ctx context.Context, key string, ttl time.Duration, l
 	if ttl < 0 || ttl%time.Second != 0 || (ttl > 0 && int64(ttl) > math.MaxInt64/int64(c.options.redisTTLFactor)) {
 		return zero, ErrInvalidTTL
 	}
-	if c.closed() {
+	if c.ctx.Err() != nil {
 		return zero, ErrClosed
 	}
 	redisKey, now := c.redisKey(key), time.Now()
 	if e := c.lookup[T](redisKey, now); e != nil && e.fresh(now) {
-		return c.deliver[T](key, e, Local, false), nil
+		return c.deliver[T](key, e, SourceLocal, false), nil
 	}
 	read := getOptions{allowStale: true}
 	for _, opt := range opts {
 		opt(&read)
 	}
-	call := c.startCall(ctx, redisKey, ttl, load, read.allowStale)
-	e, source, stale, err := c.wait(ctx, call, read.allowStale)
+	f := c.startFlight(ctx, redisKey, ttl, load, read.allowStale)
+	e, source, stale, err := c.wait(ctx, f, read.allowStale)
 	if err != nil {
 		return zero, err
 	}
@@ -172,12 +163,12 @@ func (c *Cache) Delete(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if c.closed() {
+	if c.ctx.Err() != nil {
 		return ErrClosed
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	defer context.AfterFunc(c.workCtx, cancel)()
+	defer context.AfterFunc(c.ctx, cancel)()
 	redisKey := c.redisKey(key)
 	c.invalidate(redisKey)
 	defer c.invalidate(redisKey)
@@ -196,7 +187,7 @@ func (c *Cache) invalidate(redisKey string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.local.delete(redisKey)
-	delete(c.calls, redisKey)
+	delete(c.flights, redisKey)
 }
 
 // LocalStats returns the usable local entries and the eviction count.

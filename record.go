@@ -103,7 +103,7 @@ func decodeEntry[T any](body []byte, pttl int64, start time.Time) (*entry, error
 		if raw.FreshUntil != 0 {
 			return nil, errors.New("cache: expiring entry has no Redis expiry")
 		}
-		e.freshUntil = start.Add(time.Minute)
+		e.freshUntil = start.Add(localRecheckInterval)
 		e.serveUntil = e.freshUntil
 	} else {
 		return nil, redis.Nil

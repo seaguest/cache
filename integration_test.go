@@ -137,9 +137,9 @@ func TestRedisDeleteFencesLateLoad(t *testing.T) {
 			}()
 			<-started
 			a.mu.Lock()
-			oldWork := a.calls[a.redisKey("key")]
+			oldFlight := a.flights[a.redisKey("key")]
 			a.mu.Unlock()
-			if oldWork == nil {
+			if oldFlight == nil {
 				close(release)
 				t.Fatal("missing old load")
 			}
@@ -162,7 +162,7 @@ func TestRedisDeleteFencesLateLoad(t *testing.T) {
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
-			<-oldWork.done
+			<-oldFlight.done
 			raw, err := p.Get(context.Background(), b.redisKey("key")).Bytes()
 			if !writeBeforeOld {
 				if err != redis.Nil {
@@ -229,12 +229,12 @@ func TestRedisResubscribeClearsLocalAndDetachesLoad(t *testing.T) {
 	started, release := make(chan struct{}), make(chan struct{})
 	returned := make(chan error, 1)
 	go func() {
-		_, err := c.Get(context.Background(), "work", time.Minute, blocked("old", started, release))
+		_, err := c.Get(context.Background(), "key", time.Minute, blocked("old", started, release))
 		returned <- err
 	}()
 	<-started
 	c.mu.Lock()
-	oldWork := c.calls[c.redisKey("work")]
+	oldFlight := c.flights[c.redisKey("key")]
 	c.mu.Unlock()
 	_, err := p.Do(context.Background(), "CLIENT", "KILL", "TYPE", "PUBSUB").Result()
 	if err != nil {
@@ -253,8 +253,8 @@ func TestRedisResubscribeClearsLocalAndDetachesLoad(t *testing.T) {
 	if err := <-returned; err != nil {
 		t.Fatal(err)
 	}
-	<-oldWork.done
-	if c.local.get(c.redisKey("work")) != nil {
+	<-oldFlight.done
+	if c.local.get(c.redisKey("key")) != nil {
 		t.Fatal("pre-subscription load installed locally")
 	}
 }
@@ -335,7 +335,7 @@ func BenchmarkRedisHit(b *testing.B) {
 	var reads, loads atomic.Int64
 	ns := fmt.Sprintf("bench-%d", time.Now().UnixNano())
 	c := New(p, 64<<20, Namespace(ns), OnRead(func(_ string, source Source, _ bool) {
-		if source == Redis {
+		if source == SourceRedis {
 			reads.Add(1)
 		}
 	}), OnError(func(context.Context, error) {}))
@@ -368,7 +368,7 @@ func TestPublishedLoadExpiryAndFillMarker(t *testing.T) {
 	}{{"strict_freshness", 4, true}, {"default_retention", 1, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := integrationPool(t)
-			c, _ := newTestClient(t)
+			c, _ := newTestCache(t)
 			defer c.Close()
 			c.options.namespace = fmt.Sprintf("expired-%s-%d", tc.name, time.Now().UnixNano())
 			c.options.redisTTLFactor = tc.factor
@@ -385,7 +385,7 @@ func TestPublishedLoadExpiryAndFillMarker(t *testing.T) {
 			}
 			<-entered
 			c.mu.Lock()
-			old := c.calls[c.redisKey("key")]
+			old := c.flights[c.redisKey("key")]
 			c.mu.Unlock()
 			if joined, err := c.Get(context.Background(), "key", time.Second, counted("unexpected")); err != nil || joined != "old" || calls.Load() != 1 {
 				t.Fatalf("joined=%q calls=%d err=%v", joined, calls.Load(), err)
@@ -412,10 +412,10 @@ func TestPublishedLoadExpiryAndFillMarker(t *testing.T) {
 			}()
 			<-started
 			c.mu.Lock()
-			newer := c.calls[c.redisKey("key")]
+			newer := c.flights[c.redisKey("key")]
 			c.mu.Unlock()
 			if newer == old {
-				t.Fatal("expired work reused")
+				t.Fatal("expired flight reused")
 			}
 			// The old fill resumes first, after freshness expired, and must not
 			// consume the marker held by the new load.
@@ -445,7 +445,7 @@ func TestRedisConcurrentFillsFirstWriterWins(t *testing.T) {
 	p := integrationPool(t)
 	ns := fmt.Sprintf("racing-%d", time.Now().UnixNano())
 	makeClient := func() *Cache {
-		c, _ := newTestClient(t)
+		c, _ := newTestCache(t)
 		c.options.namespace = ns
 		c.rdb = p.WithTimeout(redisTimeout)
 		return c
@@ -463,7 +463,7 @@ func TestRedisConcurrentFillsFirstWriterWins(t *testing.T) {
 	}()
 	<-aStarted
 	a.mu.Lock()
-	aw := a.calls[a.redisKey("k")]
+	af := a.flights[a.redisKey("k")]
 	a.mu.Unlock()
 	go func() {
 		_, err := b.Get(context.Background(), "k", time.Minute, blocked("winner", bStarted, bRelease))
@@ -471,18 +471,18 @@ func TestRedisConcurrentFillsFirstWriterWins(t *testing.T) {
 	}()
 	<-bStarted
 	b.mu.Lock()
-	bw := b.calls[b.redisKey("k")]
+	bf := b.flights[b.redisKey("k")]
 	b.mu.Unlock()
 	close(bRelease)
 	if err := <-bDone; err != nil {
 		t.Fatal(err)
 	}
-	<-bw.done
+	<-bf.done
 	close(aRelease)
 	if err := <-aDone; err != nil {
 		t.Fatal(err)
 	}
-	<-aw.done
+	<-af.done
 	if a.local.get(a.redisKey("k")) != nil {
 		t.Fatal("loser installed locally")
 	}

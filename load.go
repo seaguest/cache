@@ -8,9 +8,9 @@ import (
 	"time"
 )
 
-// call is the shared work of one key and type. stale and staleSource are set
+// flight is the shared load of one key and type. stale and staleSource are set
 // before staleReady closes; result, source and err before ready closes.
-type call struct {
+type flight struct {
 	valueType           reflect.Type
 	staleReady          chan struct{}
 	ready               chan struct{}
@@ -20,23 +20,23 @@ type call struct {
 	err                 error
 }
 
-func newCall(valueType reflect.Type) *call {
-	return &call{valueType: valueType, staleReady: make(chan struct{}), ready: make(chan struct{}), done: make(chan struct{})}
+func newFlight(valueType reflect.Type) *flight {
+	return &flight{valueType: valueType, staleReady: make(chan struct{}), ready: make(chan struct{}), done: make(chan struct{})}
 }
 
-func (call *call) offerStale(e *entry, source Source) {
-	if call.stale == nil {
-		call.stale, call.staleSource = e, source
-		close(call.staleReady)
+func (f *flight) offerStale(e *entry, source Source) {
+	if f.stale == nil {
+		f.stale, f.staleSource = e, source
+		close(f.staleReady)
 	}
 }
 
-func (call *call) finish(result *entry, source Source, err error) {
-	call.result, call.source, call.err = result, source, err
-	close(call.ready)
+func (f *flight) finish(result *entry, source Source, err error) {
+	f.result, f.source, f.err = result, source, err
+	close(f.ready)
 }
 
-func closed(ch <-chan struct{}) bool {
+func isClosed(ch <-chan struct{}) bool {
 	select {
 	case <-ch:
 		return true
@@ -45,122 +45,122 @@ func closed(ch <-chan struct{}) bool {
 	}
 }
 
-// startCall joins the reusable call of redisKey or starts one.
-func (c *Cache) startCall[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error), allowStale bool) *call {
+// startFlight joins the reusable flight of redisKey or starts one.
+func (c *Cache) startFlight[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error), allowStale bool) *flight {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now, valueType := time.Now(), reflect.TypeFor[T]()
-	if existing := c.calls[redisKey]; existing != nil && existing.valueType == valueType {
-		// A completed call that is no longer reusable may still be filling.
+	if existing := c.flights[redisKey]; existing != nil && existing.valueType == valueType {
+		// A completed flight that is no longer reusable may still be filling.
 		// Replace it without disturbing its waiters.
-		if !closed(existing.ready) || existing.err == nil && existing.result.usable(now) && (allowStale || existing.result.fresh(now)) {
+		if !isClosed(existing.ready) || existing.err == nil && existing.result.usable(now) && (allowStale || existing.result.fresh(now)) {
 			return existing
 		}
 	}
-	call := newCall(valueType)
-	if c.closed() {
-		call.finish(nil, Local, ErrClosed)
-		close(call.done)
-		return call
+	f := newFlight(valueType)
+	if c.ctx.Err() != nil {
+		f.finish(nil, SourceLocal, ErrClosed)
+		close(f.done)
+		return f
 	}
 	if e := c.lookup[T](redisKey, now); e != nil {
 		if e.fresh(now) {
-			call.finish(e, Local, nil)
-			close(call.done)
-			return call
+			f.finish(e, SourceLocal, nil)
+			close(f.done)
+			return f
 		}
-		call.offerStale(e, Local)
+		f.offerStale(e, SourceLocal)
 	}
 	if !c.options.disabled {
-		c.calls[redisKey] = call
+		c.flights[redisKey] = f
 	}
 	// Loaders keep the caller's values but not its cancellation.
-	go c.run(context.WithoutCancel(ctx), redisKey, ttl, load, call)
-	return call
+	go c.run(context.WithoutCancel(ctx), redisKey, ttl, load, f)
+	return f
 }
 
 // wait blocks until the caller can take a value: a completed result first, then
 // a usable stale value if allowed, also over an error.
-func (c *Cache) wait(ctx context.Context, call *call, allowStale bool) (*entry, Source, bool, error) {
+func (c *Cache) wait(ctx context.Context, f *flight, allowStale bool) (*entry, Source, bool, error) {
 	var staleReady <-chan struct{}
 	if allowStale {
-		staleReady = call.staleReady
+		staleReady = f.staleReady
 	}
 	for {
 		select {
 		case <-staleReady:
 			staleReady = nil
-		case <-call.ready:
+		case <-f.ready:
 		case <-ctx.Done():
-			return nil, Local, false, ctx.Err()
-		case <-c.workCtx.Done():
-			return nil, Local, false, ErrClosed
+			return nil, SourceLocal, false, ctx.Err()
+		case <-c.ctx.Done():
+			return nil, SourceLocal, false, ErrClosed
 		}
-		ready := closed(call.ready)
-		if ready && call.err == nil {
-			return call.result, call.source, !call.result.fresh(time.Now()), nil
+		ready := isClosed(f.ready)
+		if ready && f.err == nil {
+			return f.result, f.source, !f.result.fresh(time.Now()), nil
 		}
-		if allowStale && closed(call.staleReady) && call.stale.usable(time.Now()) {
-			return call.stale, call.staleSource, true, nil
+		if allowStale && isClosed(f.staleReady) && f.stale.usable(time.Now()) {
+			return f.stale, f.staleSource, true, nil
 		}
 		if ready {
-			return nil, Local, false, call.err
+			return nil, SourceLocal, false, f.err
 		}
 	}
 }
 
-func (c *Cache) run[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error), call *call) {
+func (c *Cache) run[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error), f *flight) {
 	defer func() {
 		// User loaders, MarshalJSON and UnmarshalJSON run on this goroutine.
 		if r := recover(); r != nil {
-			c.fail(call, fmt.Errorf("cache: load panic: %v", r))
+			c.fail(f, fmt.Errorf("cache: load panic: %v", r))
 		}
 		c.mu.Lock()
-		if c.calls[redisKey] == call {
-			delete(c.calls, redisKey)
+		if c.flights[redisKey] == f {
+			delete(c.flights, redisKey)
 		}
 		c.mu.Unlock()
-		close(call.done)
+		close(f.done)
 	}()
 	var cached *entry
 	var marker string
 	if !c.options.disabled {
-		cached, marker = c.prepare[T](redisKey, call)
+		cached, marker = c.readOrClaim[T](redisKey, f)
 	}
-	if c.closed() {
-		call.finish(nil, Local, ErrClosed)
+	if c.ctx.Err() != nil {
+		f.finish(nil, SourceLocal, ErrClosed)
 		return
 	}
 	if cached != nil {
-		c.storeLocal(redisKey, call, cached)
-		call.finish(cached, Redis, nil)
+		c.storeLocal(redisKey, f, cached)
+		f.finish(cached, SourceRedis, nil)
 		return
 	}
 	value, body, err := c.loadEntry(ctx, ttl, load)
 	if err != nil {
-		c.fail(call, err)
+		c.fail(f, err)
 		return
 	}
-	call.finish(value, Loader, nil)
-	if !c.closed() {
-		c.store(redisKey, call, value, body, ttl, marker)
+	f.finish(value, SourceLoader, nil)
+	if c.ctx.Err() == nil {
+		c.store(redisKey, f, value, body, ttl, marker)
 	}
 }
 
-// fail ends the call with err. It reports err when callers may not see it.
-func (c *Cache) fail(call *call, err error) {
-	finished := closed(call.ready)
-	if finished || call.stale != nil {
+// fail ends the flight with err. It reports err when callers may not see it.
+func (c *Cache) fail(f *flight, err error) {
+	finished := isClosed(f.ready)
+	if finished || f.stale != nil {
 		c.report("load", err)
 	}
 	if !finished {
-		call.finish(nil, Local, err)
+		f.finish(nil, SourceLocal, err)
 	}
 }
 
-// prepare returns a fresh Redis value, or the marker that permits a fill.
-func (c *Cache) prepare[T any](redisKey string, call *call) (*entry, string) {
-	ctx, cancel := context.WithTimeout(c.workCtx, redisTimeout)
+// readOrClaim returns a fresh Redis value, or the marker that permits a fill.
+func (c *Cache) readOrClaim[T any](redisKey string, f *flight) (*entry, string) {
+	ctx, cancel := context.WithTimeout(c.ctx, redisTimeout)
 	defer cancel()
 	value, err := c.readRedis[T](ctx, redisKey)
 	if err != nil {
@@ -173,10 +173,10 @@ func (c *Cache) prepare[T any](redisKey string, call *call) (*entry, string) {
 			if value.fresh(now) {
 				return value, ""
 			}
-			call.offerStale(value, Redis)
+			f.offerStale(value, SourceRedis)
 		}
 	}
-	if c.closed() {
+	if c.ctx.Err() != nil {
 		return nil, ""
 	}
 	marker, value, err := c.claim[T](ctx, redisKey)
@@ -196,7 +196,7 @@ func (c *Cache) prepare[T any](redisKey string, call *call) (*entry, string) {
 func (c *Cache) loadEntry[T any](ctx context.Context, ttl time.Duration, load func(context.Context) (T, error)) (*entry, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.options.loadTimeout)
 	defer cancel()
-	defer context.AfterFunc(c.workCtx, cancel)()
+	defer context.AfterFunc(c.ctx, cancel)()
 	value, err := load(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -222,14 +222,14 @@ func (c *Cache) loadEntry[T any](ctx context.Context, ttl time.Duration, load fu
 			result.freshUntil = result.serveUntil
 		}
 	} else {
-		result.freshUntil = now.Add(time.Minute)
+		result.freshUntil = now.Add(localRecheckInterval)
 		result.serveUntil = result.freshUntil
 	}
 	return result, body, nil
 }
 
 // store fills Redis and then the local tier. A rejected fill is stored in neither.
-func (c *Cache) store(redisKey string, call *call, value *entry, body []byte, ttl time.Duration, marker string) {
+func (c *Cache) store(redisKey string, f *flight, value *entry, body []byte, ttl time.Duration, marker string) {
 	if marker != "" {
 		var deadline time.Time
 		if ttl > 0 {
@@ -242,14 +242,14 @@ func (c *Cache) store(redisKey string, call *call, value *entry, body []byte, tt
 			return
 		}
 	}
-	c.storeLocal(redisKey, call, value)
+	c.storeLocal(redisKey, f, value)
 }
 
-// storeLocal stores e unless the call was detached by an invalidation or Close.
-func (c *Cache) storeLocal(redisKey string, call *call, e *entry) {
+// storeLocal stores e unless the flight was detached by an invalidation or Close.
+func (c *Cache) storeLocal(redisKey string, f *flight, e *entry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.calls[redisKey] == call {
+	if c.flights[redisKey] == f {
 		c.local.set(redisKey, e)
 	}
 }
