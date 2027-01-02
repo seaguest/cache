@@ -11,8 +11,6 @@ import (
 func ExampleNew() {
 	rdb := redis.NewClient(&redis.Options{
 		Addr:                  "localhost:6379",
-		Protocol:              3,
-		ClientSideCacheConfig: &redis.ClientSideCacheConfig{MaxMemoryBytes: 64 << 20},
 		ContextTimeoutEnabled: true,
 		DialTimeout:           100 * time.Millisecond,
 		DialerRetries:         1,
@@ -22,7 +20,8 @@ func ExampleNew() {
 		MaxRetries:            -1,
 	})
 	defer rdb.Close()
-	c := cache.New(rdb)
+	c := cache.New(rdb, 64<<20)
+	defer c.Close()
 	ctx := context.Background()
 	value, err := c.Get(ctx, "tenant:resource", time.Minute, loadFromSource)
 	_, _ = value, err

@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"golang.org/x/sync/singleflight"
 )
 
 // ErrInvalidTTL indicates a negative, fractional-second, or overflowing TTL.
@@ -19,25 +19,36 @@ var ErrInvalidTTL = errors.New("cache: invalid ttl, must be non-negative whole s
 // Source is where a returned value came from.
 type Source int
 
-// The sources of a returned value. SourceRedis includes a hit in the client-side
-// cache of go-redis.
+// The sources of a returned value.
 const (
-	SourceRedis Source = iota
+	SourceLocal Source = iota
+	SourceRedis
 	SourceLoader
 )
 
-func (s Source) String() string { return [...]string{"redis", "loader"}[s] }
+func (s Source) String() string { return [...]string{"local", "redis", "loader"}[s] }
 
-// Cache is a read-through cache in Redis.
+// Cache is a read-through cache with a local tier and shared invalidation.
 type Cache struct {
 	options options
 	rdb     *redis.Client
-	loads   singleflight.Group
+	local   *local
+	pubsub  *redis.PubSub
+	mu      sync.Mutex
+	flights map[string]*flight // by Redis key
 }
 
-// New constructs a cache. The caller configures, owns and closes rdb. Enable
-// client-side caching on it to serve hits from process memory.
-func New(rdb *redis.Client, opts ...Option) *Cache {
+// New constructs a cache whose local tier holds about localMaxBytes. The caller
+// configures, owns and closes rdb, and calls Close to end the subscription to
+// invalidations.
+func New(rdb *redis.Client, localMaxBytes int64, opts ...Option) *Cache {
+	c := newCache(rdb, localMaxBytes, opts...)
+	c.pubsub = rdb.Subscribe(context.Background(), c.channel())
+	go c.watch(c.pubsub.ChannelWithSubscriptions())
+	return c
+}
+
+func newCache(rdb *redis.Client, localMaxBytes int64, opts ...Option) *Cache {
 	o := options{loadTimeout: 10 * time.Second}
 	for _, opt := range opts {
 		opt(&o)
@@ -53,21 +64,36 @@ func New(rdb *redis.Client, opts ...Option) *Cache {
 	if rdb == nil {
 		panic("cache: Redis client is nil")
 	}
-	return &Cache{options: o, rdb: rdb}
+	return &Cache{options: o, rdb: rdb, local: newLocal(localMaxBytes), flights: map[string]*flight{}}
 }
+
+// watch applies the invalidations of all processes until Close. go-redis
+// reconnects and subscribes again; anything may have been missed until then.
+func (c *Cache) watch(messages <-chan any) {
+	for message := range messages {
+		switch m := message.(type) {
+		case *redis.Subscription:
+			c.local.clear()
+		case *redis.Message:
+			c.local.delete(m.Payload)
+		}
+	}
+}
+
+// Close ends the subscription to invalidations.
+func (c *Cache) Close() error { return c.pubsub.Close() }
 
 func (c *Cache) redisKey(key string) string { return c.options.namespace + ":" + key }
-
-// loaded is what one shared load gives to each of its waiters.
-type loaded struct {
-	record []byte
-	source Source
-}
+func (c *Cache) channel() string            { return c.options.namespace + ":delete_channel" }
 
 // Get returns the value of key, calling load on a miss. The caller owns the
 // result. A Protobuf message is supported as a pointer T, not as a struct value.
+// Get does not wait for the write of a loaded value to Redis.
 func (c *Cache) Get[T any](ctx context.Context, key string, ttl time.Duration, load func(context.Context) (T, error), opts ...GetOption) (T, error) {
 	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
 	if ttl < 0 || ttl%time.Second != 0 || (ttl > 0 && int64(ttl) > math.MaxInt64/int64(c.options.redisTTLFactor)) {
 		return zero, ErrInvalidTTL
 	}
@@ -82,93 +108,55 @@ func (c *Cache) Get[T any](ctx context.Context, key string, ttl time.Duration, l
 	for _, opt := range opts {
 		opt(&read)
 	}
-	redisKey, readCtx := c.redisKey(key), ctx
-	if !read.allowStale {
-		readCtx = redis.WithoutCache(ctx)
-	}
-	record, err := c.rdb.Get(readCtx, redisKey).Bytes()
-	var stale bool
-	if err == nil {
-		if stale, err = isStale(record); err == nil && (!stale || read.allowStale) {
-			var value T
-			if value, err = decode[T](record); err == nil {
-				if stale {
-					c.loads.DoChan(redisKey, func() (any, error) { return c.load[T](ctx, redisKey, ttl, load, true) })
-				}
-				c.observe(key, SourceRedis, stale)
+	redisKey := c.redisKey(key)
+	if read.allowStale {
+		if record := c.local.get(redisKey); record != nil {
+			if value, err := decode[T](record); err == nil {
+				c.observe(key, SourceLocal, false)
 				return value, nil
 			}
 		}
 	}
-	if cause := ctx.Err(); cause != nil {
-		return zero, cause
+	record, source, stale, err := c.join(ctx, redisKey, ttl, load, false).wait(ctx, read.allowStale)
+	if err != nil {
+		return zero, err
 	}
-	// After a failed read, another one would only fail or decode the same bytes.
-	recheck := err == nil || errors.Is(err, redis.Nil)
-	if !recheck {
+	value, err := decode[T](record)
+	if err != nil && source == SourceRedis {
+		// A record that does not decode is a miss.
 		c.report("read", err)
-	}
-	ch := c.loads.DoChan(redisKey, func() (any, error) { return c.load[T](ctx, redisKey, ttl, load, recheck) })
-	select {
-	case <-ctx.Done():
-		return zero, ctx.Err()
-	case r := <-ch:
-		if r.Err != nil {
-			return zero, r.Err
-		}
-		got := r.Val.(loaded)
-		value, err := decode[T](got.record)
+		c.local.delete(redisKey)
+		record, source, stale, err = c.join(ctx, redisKey, ttl, load, true).wait(ctx, false)
 		if err != nil {
-			return zero, fmt.Errorf("cache: decode: %w", err)
+			return zero, err
 		}
-		c.observe(key, got.source, false)
-		return value, nil
+		value, err = decode[T](record)
 	}
+	if err != nil {
+		return zero, fmt.Errorf("cache: decode: %w", err)
+	}
+	c.observe(key, source, stale)
+	return value, nil
 }
 
-// load runs once for all concurrent callers of one key, detached from the
-// cancellation of the caller that started it.
-func (c *Cache) load[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error), recheck bool) (result any, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("cache: load panic: %v", r)
-		}
-		if err != nil {
-			c.report("load", err)
-		}
-	}()
-	ctx = context.WithoutCancel(ctx)
-	// The client-side cache can lag behind the write of an earlier load until its
-	// invalidation is applied, so ask Redis itself before loading again.
-	if recheck {
-		if record, err := c.rdb.Get(redis.WithoutCache(ctx), redisKey).Bytes(); err == nil {
-			if stale, err := isStale(record); err == nil && !stale {
-				return loaded{record, SourceRedis}, nil
-			}
-		}
-	}
-	loadCtx, cancel := context.WithTimeout(ctx, c.options.loadTimeout)
-	defer cancel()
-	value, err := load(loadCtx)
-	if err != nil {
-		return nil, err
-	}
-	record, err := encode(value, ttl)
-	if err != nil {
-		return nil, err
-	}
-	// Zero, for TTL 0, sets no expiry.
-	if err := c.rdb.Set(ctx, redisKey, record, ttl*time.Duration(c.options.redisTTLFactor)).Err(); err != nil {
-		c.report("write", err)
-	}
-	return loaded{record, SourceLoader}, nil
-}
-
-// Delete removes key. Redis then invalidates it in every client that tracks it,
-// including this one.
+// Delete removes key from Redis and from the local tier of every process.
 func (c *Cache) Delete(ctx context.Context, key string) error {
-	return c.rdb.Del(ctx, c.redisKey(key)).Err()
+	redisKey := c.redisKey(key)
+	_, err := c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+		p.Del(ctx, redisKey)
+		p.Publish(ctx, c.channel(), redisKey)
+		return nil
+	})
+	// A later Get must not join a flight that may hold the deleted value.
+	c.mu.Lock()
+	delete(c.flights, redisKey)
+	c.mu.Unlock()
+	c.local.delete(redisKey)
+	return err
 }
+
+// LocalStats returns the local entries.
+func (c *Cache) LocalStats() []LocalEntry { return c.local.entries(c.redisKey("")) }
 
 func (c *Cache) observe(key string, source Source, stale bool) {
 	if c.options.onRead != nil {

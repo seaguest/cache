@@ -72,73 +72,84 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// integrationCache returns a cache on its own client with client-side caching.
-func integrationCache(t *testing.T) (*Cache, *redis.Client) {
+// integrationCache returns a subscribed cache on its own client.
+func integrationCache(t *testing.T) *Cache {
 	t.Helper()
-	rdb := redis.NewClient(&redis.Options{
-		Network:               "unix",
-		Addr:                  integrationSocket,
-		Protocol:              3,
-		ClientSideCacheConfig: &redis.ClientSideCacheConfig{MaxMemoryBytes: 16 << 20},
-	})
+	rdb := redis.NewClient(&redis.Options{Network: "unix", Addr: integrationSocket})
 	t.Cleanup(func() { _ = rdb.Close() })
-	if err := rdb.FlushDB(context.Background()).Err(); err != nil {
+	ctx := context.Background()
+	if err := rdb.FlushDB(ctx).Err(); err != nil {
 		t.Fatal(err)
 	}
-	return New(rdb, OnError(func(err error) { t.Error(err) })), rdb
+	c := New(rdb, 1<<20, OnError(func(err error) { t.Error(err) }))
+	t.Cleanup(func() {
+		settle(c) // before rdb closes
+		_ = c.Close()
+	})
+	// Wait for the subscription, which clears the local tier.
+	record, err := encode("probe", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.local.set("default:probe", record)
+	eventually(t, func() bool {
+		return rdb.Publish(ctx, c.channel(), "default:probe").Err() == nil && len(c.LocalStats()) == 0
+	})
+	return c
 }
 
-// eventually waits for an invalidation to reach a client.
+// eventually waits for a message to arrive.
 func eventually(t *testing.T, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(2 * time.Second); !ok(); time.Sleep(time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("condition not reached")
 		}
 	}
 }
 
-func TestIntegrationDeleteInvalidatesOtherClient(t *testing.T) {
-	first, _ := integrationCache(t)
-	second, rdb := integrationCache(t)
-	ctx := context.Background()
+func TestIntegrationDeleteInvalidatesOtherProcess(t *testing.T) {
+	first, second := integrationCache(t), integrationCache(t)
 	var source atomic.Value
 	source.Store("old")
 	load := func(context.Context) (string, error) { return source.Load().(string), nil }
-	mustGet(t, first, "k", load)
-	mustGet(t, second, "k", load)
-	hits := rdb.CSCStats().Hits
-	if got := mustGet(t, second, "k", load); got != "old" || rdb.CSCStats().Hits != hits+1 {
-		t.Fatalf("not served client-side: %q %+v", got, rdb.CSCStats())
+	mustStore(t, first, "k", load)
+	mustStore(t, second, "k", load)
+	if len(second.LocalStats()) != 1 {
+		t.Fatal(second.LocalStats())
 	}
 	source.Store("new")
-	if err := first.Delete(ctx, "k"); err != nil {
+	if err := first.Delete(context.Background(), "k"); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, func() bool { return mustGet(t, second, "k", load) == "new" })
-}
-
-func TestIntegrationAllowStaleFalseReadsRedis(t *testing.T) {
-	c, _ := integrationCache(t)
-	other, _ := integrationCache(t)
-	mustGet(t, c, "k", value(1))
-	mustGet(t, c, "k", value(1))
-	if err := other.Delete(context.Background(), "k"); err != nil {
-		t.Fatal(err)
+	if len(first.LocalStats()) != 0 {
+		t.Fatal("still local where deleted")
 	}
-	if got := mustGet(t, c, "k", value(2), AllowStale(false)); got != 2 {
+	eventually(t, func() bool { return len(second.LocalStats()) == 0 })
+	if got := mustStore(t, second, "k", load); got != "new" {
 		t.Fatal(got)
 	}
 }
 
-// Concurrent readers see the old nil or stale reply in the client-side cache for
-// a moment after a load has written its value. That must not load again.
-func TestIntegrationOneLoadPerKey(t *testing.T) {
-	c, rdb := integrationCache(t)
+// A lost connection is replaced, and the new subscription clears the local tier.
+func TestIntegrationResubscribeClearsLocal(t *testing.T) {
+	c := integrationCache(t)
+	mustStore(t, c, "k", value(1))
+	if len(c.LocalStats()) != 1 {
+		t.Fatal(c.LocalStats())
+	}
+	if err := c.rdb.ClientKillByFilter(context.Background(), "TYPE", "pubsub").Err(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, func() bool { return len(c.LocalStats()) == 0 })
+}
+
+func TestIntegrationConcurrentReadersLoadOnce(t *testing.T) {
+	c := integrationCache(t)
 	for round := range 50 {
 		key := fmt.Sprint("k", round)
 		if round%2 == 1 {
-			if err := rdb.Set(context.Background(), c.redisKey(key), staleRecord(t, "old"), 0).Err(); err != nil {
+			if err := c.rdb.Set(context.Background(), c.redisKey(key), staleRecord(t, "old"), 0).Err(); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -160,6 +171,7 @@ func TestIntegrationOneLoadPerKey(t *testing.T) {
 			})
 		}
 		readers.Wait()
+		settle(c)
 		if got := loads.Load(); got != 1 {
 			t.Fatalf("round %d: %d loads", round, got)
 		}
