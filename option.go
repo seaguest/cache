@@ -42,7 +42,11 @@ func OnRead(onRead func(key string, source Source, stale bool)) Option {
 	return func(o *options) { o.onRead = onRead }
 }
 
-// OnError registers a background and infrastructure error callback.
+// OnError registers a background and infrastructure error callback. A loader
+// error is returned to the waiting callers and is reported here only when a
+// stale value may have hidden it. If every caller gave up before the loader
+// failed, it is neither returned nor reported, so a loader that must log its
+// errors should do so itself.
 func OnError(onError func(ctx context.Context, err error)) Option {
 	return func(o *options) { o.onError = onError }
 }

@@ -1530,14 +1530,28 @@ func TestNilSurvivesTypeChanges(t *testing.T) {
 	mustGet(t, writer, "shape", value[*sample](nil))
 	reader := newPeer(t, store)
 	defer reader.Close()
-	if got := mustGet(t, reader, "shape", unexpected[sample]); got.Name != "" || got.Values != nil {
-		t.Fatalf("value not zero: %+v", got)
+	checkNilRead(t, reader, store, func(v sample) bool { return v.Name == "" && v.Values == nil })
+	checkNilRead(t, reader, store, func(v *sample) bool { return v == nil })
+	checkNilRead(t, reader, store, func(v *structpb.Value) bool { return v == nil })
+}
+
+// checkNilRead reads the nil record as T twice: the first read takes one Redis
+// read and the second is a local hit.
+func checkNilRead[T any](t *testing.T, c *Cache, store *fakeStore, zero func(T) bool) {
+	t.Helper()
+	reads := func() int {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return store.reads
 	}
-	if got := mustGet(t, reader, "shape", unexpected[*sample]); got != nil {
-		t.Fatalf("pointer=%v", got)
-	}
-	if got := mustGet(t, reader, "shape", unexpected[*structpb.Value]); got != nil {
-		t.Fatalf("message=%v", got)
+	before := reads()
+	for i := range 2 {
+		if got := mustGet(t, c, "shape", unexpected[T]); !zero(got) {
+			t.Fatalf("read %d: %T = %v", i, got, got)
+		}
+		if got := reads(); got != before+1 {
+			t.Fatalf("read %d as %v: redis reads=%d, want %d", i, reflect.TypeFor[T](), got, before+1)
+		}
 	}
 }
 

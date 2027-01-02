@@ -18,7 +18,8 @@ import (
 var (
 	// ErrInvalidTTL indicates a negative, fractional-second, or overflowing TTL.
 	ErrInvalidTTL = errors.New("cache: invalid ttl, must be non-negative whole seconds")
-	// ErrClosed indicates a call on, or interrupted by, a closed Cache.
+	// ErrClosed indicates a Get or Delete on a closed Cache, or a Get interrupted
+	// by Close.
 	ErrClosed = errors.New("cache: closed")
 )
 

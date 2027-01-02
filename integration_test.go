@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -274,13 +275,36 @@ func TestIdleSubscriptionSurvivesPoolReadTimeout(t *testing.T) {
 	waitSubscribers(t, p, c.deleteChannel(), 1)
 }
 
+// watcherRunning reports whether a watchInvalidations goroutine that New started
+// on the calling goroutine still exists.
+func watcherRunning() bool {
+	buf := make([]byte, 1<<20)
+	self := strings.Fields(string(buf[:runtime.Stack(buf, false)]))[1]
+	creator := "created by github.com/seaguest/cache.New in goroutine " + self + "\n"
+	for stack := range strings.SplitSeq(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		if strings.Contains(stack, ".(*Cache).watchInvalidations(") && strings.Contains(stack, creator) {
+			return true
+		}
+	}
+	return false
+}
+
 func TestCloseStopsSubscriptionAndPreservesPool(t *testing.T) {
 	p := integrationPool(t)
 	ns := fmt.Sprintf("close-%d", time.Now().UnixNano())
 	c := New(p, 64<<20, Namespace(ns), OnError(func(context.Context, error) {}))
 	waitSubscribers(t, p, c.deleteChannel(), 1)
+	// Other tests' watchers were not started by this goroutine.
+	if !watcherRunning() {
+		t.Fatal("watcher goroutine not found")
+	}
 	if err := c.Close(); err != nil {
 		t.Fatal(err)
+	}
+	for exit := time.Now().Add(2 * time.Second); watcherRunning(); time.Sleep(time.Millisecond) {
+		if time.Now().After(exit) {
+			t.Fatal("watcher goroutine did not exit")
+		}
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for {
