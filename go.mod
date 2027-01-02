@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	github.com/redis/go-redis/v9 v9.24.1
-	github.com/seaguest/deepcopy v1.1.3-0.20270102042855-eef840a9d041
+	github.com/seaguest/deepcopy v1.2.0
 	google.golang.org/protobuf v1.28.0
 )
 

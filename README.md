@@ -71,7 +71,7 @@ Ordinary values use JSON for Redis, and local storage keeps the value decoded fr
 
 - A value that encodes but cannot be decoded, such as one with a non-nil interface field that has methods, returns an error and is not cached.
 - Fields tagged `json:"-"` and unexported fields that JSON omits are reset, also in types that implement `DeepCopy() any`. Values held in `any` take their JSON types, so numbers become `float64` and can lose precision.
-- Any private slice, map or pointer that a custom `UnmarshalJSON` fills is shared by all callers that hit the same local entry, even if `UnmarshalJSON` allocates it freshly. A type whose code changes such data in place, including through its own methods, must implement `DeepCopy() any`. Types that `deepcopy` handles itself, such as `big.Int`, are not affected.
+- Any private slice, map or pointer that a custom `UnmarshalJSON` fills is shared by all callers that hit the same local entry, even if `UnmarshalJSON` allocates it freshly. A type whose code changes such data in place, including through its own methods, must implement `DeepCopy() any`. Give it a value receiver: `deepcopy` calls a pointer-receiver method only on addressable values, so a value cached by value would not use it. Types that `deepcopy` handles itself, such as `big.Int`, are not affected.
 
 A successful `nil` result resets the destination to its zero value. A Protobuf explicit null remains distinct from a nil message. Non-nil empty collections remain empty.
 
