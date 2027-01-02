@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -94,23 +93,22 @@ func decodeEntry[T any](body []byte, pttl int64, start time.Time) (*entry, error
 		}
 	}
 	e := &entry{value: value, size: len(body)}
-	if raw.FreshUntil != 0 {
-		e.freshUntil = time.UnixMilli(raw.FreshUntil)
-	}
+	// PTTL comes from the script that read the value, so it is -1 when the key
+	// has no expiry and otherwise the time left.
 	if pttl >= 0 {
 		e.serveUntil = start.Add(time.Duration(pttl) * time.Millisecond)
-	} else if pttl == -1 {
-		if raw.FreshUntil != 0 {
-			return nil, errors.New("cache: expiring entry has no Redis expiry")
-		}
-		e.freshUntil = start.Add(localRecheckInterval)
-		e.serveUntil = e.freshUntil
-	} else {
-		return nil, redis.Nil
-	}
-	if !e.serveUntil.IsZero() && (e.freshUntil.IsZero() || e.freshUntil.After(e.serveUntil)) {
+		// fresh_until is the writer's clock, so it may pass the retention.
 		e.freshUntil = e.serveUntil
+		if t := time.UnixMilli(raw.FreshUntil); raw.FreshUntil != 0 && t.Before(e.serveUntil) {
+			e.freshUntil = t
+		}
+		return e, nil
 	}
+	if raw.FreshUntil != 0 {
+		return nil, errors.New("cache: expiring entry has no Redis expiry")
+	}
+	e.freshUntil = start.Add(localRecheckInterval)
+	e.serveUntil = e.freshUntil
 	return e, nil
 }
 

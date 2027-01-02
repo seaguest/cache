@@ -31,8 +31,8 @@ func (f *flight) offerStale(e *entry, source Source) {
 	}
 }
 
-func (f *flight) finish(result *entry, source Source, err error) {
-	f.result, f.source, f.err = result, source, err
+func (f *flight) finish(e *entry, source Source, err error) {
+	f.result, f.source, f.err = e, source, err
 	close(f.ready)
 }
 
@@ -79,9 +79,16 @@ func (c *Cache) startFlight[T any](ctx context.Context, redisKey string, ttl tim
 	return f
 }
 
+// served is what one waiter takes from a flight.
+type served struct {
+	e      *entry
+	source Source
+	stale  bool
+}
+
 // wait blocks until the caller can take a value: a completed result first, then
 // a usable stale value if allowed, also over an error.
-func (c *Cache) wait(ctx context.Context, f *flight, allowStale bool) (*entry, Source, bool, error) {
+func (c *Cache) wait(ctx context.Context, f *flight, allowStale bool) (served, error) {
 	var staleReady <-chan struct{}
 	if allowStale {
 		staleReady = f.staleReady
@@ -92,19 +99,19 @@ func (c *Cache) wait(ctx context.Context, f *flight, allowStale bool) (*entry, S
 			staleReady = nil
 		case <-f.ready:
 		case <-ctx.Done():
-			return nil, SourceLocal, false, ctx.Err()
+			return served{}, ctx.Err()
 		case <-c.ctx.Done():
-			return nil, SourceLocal, false, ErrClosed
+			return served{}, ErrClosed
 		}
 		ready := isClosed(f.ready)
 		if ready && f.err == nil {
-			return f.result, f.source, !f.result.fresh(time.Now()), nil
+			return served{f.result, f.source, !f.result.fresh(time.Now())}, nil
 		}
 		if allowStale && isClosed(f.staleReady) && f.stale.usable(time.Now()) {
-			return f.stale, f.staleSource, true, nil
+			return served{f.stale, f.staleSource, true}, nil
 		}
 		if ready {
-			return nil, SourceLocal, false, f.err
+			return served{}, f.err
 		}
 	}
 }
@@ -136,14 +143,14 @@ func (c *Cache) run[T any](ctx context.Context, redisKey string, ttl time.Durati
 		f.finish(cached, SourceRedis, nil)
 		return
 	}
-	value, body, err := c.loadEntry(ctx, ttl, load)
+	loaded, body, err := c.loadEntry(ctx, ttl, load)
 	if err != nil {
 		c.fail(f, err)
 		return
 	}
-	f.finish(value, SourceLoader, nil)
+	f.finish(loaded, SourceLoader, nil)
 	if c.ctx.Err() == nil {
-		c.store(redisKey, f, value, body, ttl, marker)
+		c.store(redisKey, f, loaded, body, ttl, marker)
 	}
 }
 
@@ -162,31 +169,31 @@ func (c *Cache) fail(f *flight, err error) {
 func (c *Cache) readOrClaim[T any](redisKey string, f *flight) (*entry, string) {
 	ctx, cancel := context.WithTimeout(c.ctx, redisTimeout)
 	defer cancel()
-	value, err := c.readRedis[T](ctx, redisKey)
+	e, err := c.readRedis[T](ctx, redisKey)
 	if err != nil {
 		c.report("read Redis", err)
 		if !errors.Is(err, errInvalidRecord) {
 			return nil, ""
 		}
-	} else if value != nil {
-		if now := time.Now(); value.usable(now) {
-			if value.fresh(now) {
-				return value, ""
+	} else if e != nil {
+		if now := time.Now(); e.usable(now) {
+			if e.fresh(now) {
+				return e, ""
 			}
-			f.offerStale(value, SourceRedis)
+			f.offerStale(e, SourceRedis)
 		}
 	}
 	if c.ctx.Err() != nil {
 		return nil, ""
 	}
-	marker, value, err := c.claim[T](ctx, redisKey)
+	marker, e, err := c.claim[T](ctx, redisKey)
 	if err != nil && !errors.Is(err, errInvalidRecord) {
 		c.report("claim Redis fill", err)
 		return nil, ""
 	}
-	if value != nil {
-		if now := time.Now(); value.usable(now) && value.fresh(now) {
-			return value, ""
+	if e != nil {
+		if now := time.Now(); e.usable(now) && e.fresh(now) {
+			return e, ""
 		}
 	}
 	return nil, marker
@@ -214,35 +221,32 @@ func (c *Cache) loadEntry[T any](ctx context.Context, ttl time.Duration, load fu
 	if err != nil {
 		return nil, nil, err
 	}
-	result := &entry{value: snapshot, size: len(body)}
+	e := &entry{value: snapshot, size: len(body)}
 	if ttl > 0 {
-		result.freshUntil = time.UnixMilli(freshUntil.UnixMilli())
-		result.serveUntil = now.Add(ttl * time.Duration(c.options.redisTTLFactor))
-		if result.freshUntil.After(result.serveUntil) {
-			result.freshUntil = result.serveUntil
-		}
+		e.freshUntil = time.UnixMilli(freshUntil.UnixMilli())
+		e.serveUntil = now.Add(ttl * time.Duration(c.options.redisTTLFactor))
 	} else {
-		result.freshUntil = now.Add(localRecheckInterval)
-		result.serveUntil = result.freshUntil
+		e.freshUntil = now.Add(localRecheckInterval)
+		e.serveUntil = e.freshUntil
 	}
-	return result, body, nil
+	return e, body, nil
 }
 
 // store fills Redis and then the local tier. A rejected fill is stored in neither.
-func (c *Cache) store(redisKey string, f *flight, value *entry, body []byte, ttl time.Duration, marker string) {
+func (c *Cache) store(redisKey string, f *flight, e *entry, body []byte, ttl time.Duration, marker string) {
 	if marker != "" {
 		var deadline time.Time
 		if ttl > 0 {
-			deadline = value.serveUntil
+			deadline = e.serveUntil
 		}
-		accepted, err := c.storeRedis(redisKey, marker, body, value.freshUntil, deadline)
+		accepted, err := c.storeRedis(redisKey, marker, body, e.freshUntil, deadline)
 		if err != nil {
 			c.report("write Redis", err)
-		} else if !accepted || !value.usable(time.Now()) {
+		} else if !accepted || !e.usable(time.Now()) {
 			return
 		}
 	}
-	c.storeLocal(redisKey, f, value)
+	c.storeLocal(redisKey, f, e)
 }
 
 // storeLocal stores e unless the flight was detached by an invalidation or Close.

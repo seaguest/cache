@@ -1,10 +1,13 @@
 package cache
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"log/slog"
 	"math/big"
 	"net/netip"
 	"reflect"
@@ -157,7 +160,7 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, 
 func newTestCache(tb testing.TB) (*Cache, *fakeStore) {
 	s := &fakeStore{data: map[string]fakeValue{}}
 	ctx, cancel := context.WithCancel(context.Background())
-	opts := options{namespace: "test", redisTTLFactor: 4, loadTimeout: 10 * time.Second, onError: func(context.Context, error) {}}
+	opts := options{namespace: "test", redisTTLFactor: 4, loadTimeout: 10 * time.Second, onError: func(error) {}}
 	c := &Cache{ctx: ctx, cancel: cancel, rdb: fakeClient(tb, fakeConn{s}.DoContext), options: opts, local: newLRU(64 << 20), flights: map[string]*flight{}}
 	return c, s
 }
@@ -255,16 +258,17 @@ func TestStaleWaiterRespectsDeadlineAndErrorPrecedence(t *testing.T) {
 	f := newFlight(reflect.TypeFor[string]())
 	f.offerStale(old, SourceLocal)
 	f.finish(nil, SourceLocal, errors.New("source down"))
-	if got, source, stale, err := c.wait(context.Background(), f, true); err != nil || got != old || source != SourceLocal || !stale {
+	if got, err := c.wait(context.Background(), f, true); err != nil || got != (served{old, SourceLocal, true}) {
 		t.Fatalf("usable stale = %v, %v", got, err)
 	}
 	old.serveUntil = time.Now().Add(-time.Second)
-	if _, _, _, err := c.wait(context.Background(), f, true); err == nil || err.Error() != "source down" {
+	if _, err := c.wait(context.Background(), f, true); err == nil || err.Error() != "source down" {
 		t.Fatalf("expired stale error %v", err)
 	}
 	old.serveUntil = time.Now().Add(time.Minute)
-	f.result, f.source, f.err = &entry{value: new("new")}, SourceLoader, nil
-	if got, source, stale, err := c.wait(context.Background(), f, true); err != nil || got != f.result || source != SourceLoader || stale {
+	until := time.Now().Add(time.Minute)
+	f.result, f.source, f.err = &entry{value: new("new"), freshUntil: until, serveUntil: until}, SourceLoader, nil
+	if got, err := c.wait(context.Background(), f, true); err != nil || got != (served{f.result, SourceLoader, false}) {
 		t.Fatalf("fresh result = %v, %v", got, err)
 	}
 }
@@ -522,9 +526,13 @@ func TestDecodeDeadlineAndZeroTTL(t *testing.T) {
 }
 func TestOversizedReplacementRemovesOldEntry(t *testing.T) {
 	l := newLRU(1000)
-	l.set("same", &entry{value: "old", size: 1})
-	l.set("other", &entry{value: "keep", size: 1})
-	l.set("same", &entry{value: "huge", size: 1000})
+	until := time.Now().Add(time.Hour)
+	add := func(key, v string, size int) {
+		l.set(key, &entry{value: v, size: size, freshUntil: until, serveUntil: until})
+	}
+	add("same", "old", 1)
+	add("other", "keep", 1)
+	add("same", "huge", 1000)
 	if l.get("same") != nil || l.get("other") == nil {
 		t.Fatal("oversized replacement retained old or evicted another key")
 	}
@@ -594,7 +602,7 @@ func TestRedisFailureAndWriteFailureRemainAvailable(t *testing.T) {
 		defer c.Close()
 		s.fail = true
 		var reports atomic.Int32
-		c.options.onError = func(context.Context, error) { reports.Add(1) }
+		c.options.onError = func(error) { reports.Add(1) }
 		if got := mustGet(t, c, "k", value("value")); got != "value" {
 			t.Fatal(got)
 		}
@@ -613,7 +621,7 @@ func TestRedisFailureAndWriteFailureRemainAvailable(t *testing.T) {
 		defer c.Close()
 		s.failSet = true
 		var reports atomic.Int32
-		c.options.onError = func(context.Context, error) { reports.Add(1) }
+		c.options.onError = func(error) { reports.Add(1) }
 		if got := mustGet(t, c, "k", value("value")); got != "value" {
 			t.Fatal(got)
 		}
@@ -732,10 +740,11 @@ func TestDeleteFailurePreservesResultBoundary(t *testing.T) {
 			defer c.Close()
 			key := c.redisKey("k")
 			s.data[key] = fakeValue{data: []byte("old")}
-			c.local.set(key, &entry{value: new("old"), size: 3})
+			until := time.Now().Add(time.Hour)
+			c.local.set(key, &entry{value: new("old"), size: 3, freshUntil: until, serveUntil: until})
 			s.fail = !publishFailure
 			s.failPublish = publishFailure
-			c.options.onError = func(_ context.Context, err error) { t.Error("returned error also reported:", err) }
+			c.options.onError = func(err error) { t.Error("returned error also reported:", err) }
 			if err := c.Delete(context.Background(), "k"); err == nil {
 				t.Fatal("expected error")
 			}
@@ -1427,7 +1436,7 @@ func TestLoaderErrorReportedOnlyWithStaleValue(t *testing.T) {
 	c, _ := newTestCache(t)
 	defer c.Close()
 	reports := make(chan error, 4)
-	c.options.onError = func(_ context.Context, err error) { reports <- err }
+	c.options.onError = func(err error) { reports <- err }
 	down := errors.New("source down")
 	load := func(context.Context) (string, error) { return "", down }
 	if _, err := c.Get(context.Background(), "cold", time.Minute, load); !errors.Is(err, down) {
@@ -1443,6 +1452,82 @@ func TestLoaderErrorReportedOnlyWithStaleValue(t *testing.T) {
 	}
 	if err := <-reports; !errors.Is(err, down) {
 		t.Fatal(err)
+	}
+}
+
+// Close cancels cache-owned work, which is not a failure to report.
+func TestCloseReportsNothing(t *testing.T) {
+	countReports := func(t *testing.T, c *Cache) *atomic.Int32 {
+		reports := new(atomic.Int32)
+		c.options.onError = func(err error) { reports.Add(1); t.Log(err) }
+		return reports
+	}
+	// closeAndWait closes c while the load of "k" is blocked and fails the test
+	// if that load reported anything.
+	closeAndWait := func(t *testing.T, c *Cache, entered <-chan struct{}, reports *atomic.Int32) {
+		t.Helper()
+		<-entered
+		f := inFlight(c, "k")
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		<-f.done
+		if reports.Load() != 0 {
+			t.Fatalf("reports=%d", reports.Load())
+		}
+	}
+	t.Run("redis_command", func(t *testing.T) {
+		c, _ := newTestCache(t)
+		entered := make(chan struct{})
+		c.rdb = fakeClient(t, func(ctx context.Context, _ string, _ ...any) (any, error) {
+			close(entered)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		reports := countReports(t, c)
+		result := make(chan error, 1)
+		go func() {
+			_, err := c.Get(context.Background(), "k", time.Minute, unexpected[string])
+			result <- err
+		}()
+		closeAndWait(t, c, entered, reports)
+		if err := <-result; !errors.Is(err, ErrClosed) {
+			t.Fatal(err)
+		}
+	})
+	t.Run("loader_behind_stale_value", func(t *testing.T) {
+		c, _ := newTestCache(t)
+		c.local.set(c.redisKey("k"), staleEntry("old"))
+		entered := make(chan struct{})
+		reports := countReports(t, c)
+		got, err := c.Get(context.Background(), "k", time.Minute, func(ctx context.Context) (string, error) {
+			close(entered)
+			<-ctx.Done()
+			return "", ctx.Err()
+		})
+		if err != nil || got != "old" {
+			t.Fatalf("got=%q err=%v", got, err)
+		}
+		closeAndWait(t, c, entered, reports)
+	})
+}
+
+func TestDefaultLoggerIncludesError(t *testing.T) {
+	// SetDefault also redirects the log package, so restore both.
+	previous, writer, flags := slog.Default(), log.Writer(), log.Flags()
+	defer func() {
+		slog.SetDefault(previous)
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	}()
+	var out bytes.Buffer
+	slog.SetDefault(slog.New(slog.NewTextHandler(&out, nil)))
+	c, _ := newTestCache(t)
+	defer c.Close()
+	c.options.onError = nil
+	c.report("read Redis", errors.New("redis unavailable"))
+	if !strings.Contains(out.String(), `error="redis unavailable"`) {
+		t.Fatalf("log=%q", out.String())
 	}
 }
 

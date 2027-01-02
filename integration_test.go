@@ -100,7 +100,8 @@ func waitSubscribers(t *testing.T, p *redis.Client, channel string, n int64) {
 func waitWatching(t *testing.T, p *redis.Client, c *Cache) {
 	t.Helper()
 	key := c.redisKey("watching")
-	c.local.set(key, &entry{value: new("v"), serveUntil: time.Now().Add(time.Minute)})
+	until := time.Now().Add(time.Minute)
+	c.local.set(key, &entry{value: new("v"), freshUntil: until, serveUntil: until})
 	if err := p.Publish(context.Background(), c.deleteChannel(), key).Err(); err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +120,7 @@ func TestRedisDeleteFencesLateLoad(t *testing.T) {
 			p := integrationPool(t)
 			ns := fmt.Sprintf("integration-%d", time.Now().UnixNano())
 			makeClient := func() *Cache {
-				return New(p, 64<<20, Namespace(ns), OnError(func(context.Context, error) {}))
+				return New(p, 64<<20, Namespace(ns), OnError(func(error) {}))
 			}
 			a, b, third := makeClient(), makeClient(), makeClient()
 			defer a.Close()
@@ -195,9 +196,9 @@ func TestRedisDeleteFencesLateLoad(t *testing.T) {
 func TestRedisDisabledDelete(t *testing.T) {
 	p := integrationPool(t)
 	ns := fmt.Sprintf("wire-%d", time.Now().UnixNano())
-	enabled := New(p, 64<<20, Namespace(ns), OnError(func(context.Context, error) {}))
+	enabled := New(p, 64<<20, Namespace(ns), OnError(func(error) {}))
 	defer enabled.Close()
-	disabled := New(p, 64<<20, Namespace(ns), Disabled(true), OnError(func(context.Context, error) {}))
+	disabled := New(p, 64<<20, Namespace(ns), Disabled(true), OnError(func(error) {}))
 	defer disabled.Close()
 	waitSubscribers(t, p, enabled.deleteChannel(), 1)
 	waitWatching(t, p, enabled)
@@ -221,7 +222,7 @@ func TestRedisDisabledDelete(t *testing.T) {
 func TestRedisResubscribeClearsLocalAndDetachesLoad(t *testing.T) {
 	p := integrationPool(t)
 	ns := fmt.Sprintf("reconnect-%d", time.Now().UnixNano())
-	c := New(p, 64<<20, Namespace(ns), OnError(func(context.Context, error) {}))
+	c := New(p, 64<<20, Namespace(ns), OnError(func(error) {}))
 	defer c.Close()
 	waitSubscribers(t, p, c.deleteChannel(), 1)
 	waitWatching(t, p, c)
@@ -262,7 +263,7 @@ func TestRedisResubscribeClearsLocalAndDetachesLoad(t *testing.T) {
 func TestIdleSubscriptionSurvivesPoolReadTimeout(t *testing.T) {
 	p := redis.NewClient(&redis.Options{Network: "unix", Addr: integrationSocket, ReadTimeout: 50 * time.Millisecond, WriteTimeout: time.Second})
 	defer p.Close()
-	c := New(p, 64<<20, Namespace(fmt.Sprintf("idle-%d", time.Now().UnixNano())), OnError(func(context.Context, error) {}))
+	c := New(p, 64<<20, Namespace(fmt.Sprintf("idle-%d", time.Now().UnixNano())), OnError(func(error) {}))
 	defer c.Close()
 	waitSubscribers(t, p, c.deleteChannel(), 1)
 	waitWatching(t, p, c)
@@ -292,7 +293,7 @@ func watcherRunning() bool {
 func TestCloseStopsSubscriptionAndPreservesPool(t *testing.T) {
 	p := integrationPool(t)
 	ns := fmt.Sprintf("close-%d", time.Now().UnixNano())
-	c := New(p, 64<<20, Namespace(ns), OnError(func(context.Context, error) {}))
+	c := New(p, 64<<20, Namespace(ns), OnError(func(error) {}))
 	waitSubscribers(t, p, c.deleteChannel(), 1)
 	// Other tests' watchers were not started by this goroutine.
 	if !watcherRunning() {
@@ -338,7 +339,7 @@ func BenchmarkRedisHit(b *testing.B) {
 		if source == SourceRedis {
 			reads.Add(1)
 		}
-	}), OnError(func(context.Context, error) {}))
+	}), OnError(func(error) {}))
 	defer c.Close()
 	loader := func(context.Context) (string, error) { loads.Add(1); return "value", nil }
 	if _, err := c.Get(context.Background(), "k", time.Minute, loader); err != nil {
@@ -524,7 +525,7 @@ func (h blockFillHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 // A Redis that lost its script cache is sent the source again.
 func TestRedisScriptFlushFallsBack(t *testing.T) {
 	p := integrationPool(t)
-	c := New(p, 64<<20, Namespace(fmt.Sprintf("flush-%d", time.Now().UnixNano())), OnError(func(_ context.Context, err error) { t.Error(err) }))
+	c := New(p, 64<<20, Namespace(fmt.Sprintf("flush-%d", time.Now().UnixNano())), OnError(func(err error) { t.Error(err) }))
 	defer c.Close()
 	// A late subscribe confirmation would detach the load that is waited for.
 	waitSubscribers(t, p, c.deleteChannel(), 1)
@@ -548,7 +549,7 @@ func TestPoolExhaustionFallsBack(t *testing.T) {
 	p := redis.NewClient(&redis.Options{Network: "unix", Addr: integrationSocket, PoolSize: 1, MaxActiveConns: 1, PoolTimeout: time.Second, ContextTimeoutEnabled: true, MaxRetries: -1})
 	defer p.Close()
 	var reports, loads atomic.Int32
-	c := New(p, 64<<20, OnError(func(context.Context, error) { reports.Add(1) }))
+	c := New(p, 64<<20, OnError(func(error) { reports.Add(1) }))
 	defer c.Close()
 	waitSubscribers(t, p, c.deleteChannel(), 1)
 	waitWatching(t, p, c)
@@ -591,9 +592,9 @@ func TestRedisReconnectAfterMissedDeleteZeroTTL(t *testing.T) {
 		},
 	})
 	defer rdb.Close()
-	c := New(rdb, 64<<20, Namespace(ns), OnError(func(context.Context, error) {}))
+	c := New(rdb, 64<<20, Namespace(ns), OnError(func(error) {}))
 	defer c.Close()
-	other := New(p, 64<<20, Namespace(ns), OnError(func(context.Context, error) {}))
+	other := New(p, 64<<20, Namespace(ns), OnError(func(error) {}))
 	defer other.Close()
 	waitSubscribers(t, p, c.deleteChannel(), 2)
 	waitWatching(t, p, c)
@@ -654,7 +655,7 @@ func TestClientHookAndTimeoutOwnership(t *testing.T) {
 			defer p.Close()
 			var calls atomic.Int32
 			p.AddHook(countingHook{calls: &calls})
-			c := New(p, 64<<20, Namespace(fmt.Sprintf("hook-%v-%d", enabled, time.Now().UnixNano())), OnError(func(context.Context, error) {}))
+			c := New(p, 64<<20, Namespace(fmt.Sprintf("hook-%v-%d", enabled, time.Now().UnixNano())), OnError(func(error) {}))
 			defer c.Close()
 			waitSubscribers(t, p, c.deleteChannel(), 1)
 			waitWatching(t, p, c)
@@ -677,7 +678,7 @@ func TestCancelDeleteWaitingForPool(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			p := redis.NewClient(&redis.Options{Network: "unix", Addr: integrationSocket, PoolSize: 1, MaxActiveConns: 1, ContextTimeoutEnabled: !strings.HasSuffix(mode, "-default"), MaxRetries: -1})
 			defer p.Close()
-			c := New(p, 64<<20, Namespace(fmt.Sprintf("wait-%d", time.Now().UnixNano())), OnError(func(context.Context, error) {}))
+			c := New(p, 64<<20, Namespace(fmt.Sprintf("wait-%d", time.Now().UnixNano())), OnError(func(error) {}))
 			defer c.Close()
 			waitSubscribers(t, p, c.deleteChannel(), 1)
 			waitWatching(t, p, c)

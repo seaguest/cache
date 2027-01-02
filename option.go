@@ -1,9 +1,6 @@
 package cache
 
-import (
-	"context"
-	"time"
-)
+import "time"
 
 type options struct {
 	namespace      string
@@ -11,7 +8,7 @@ type options struct {
 	redisTTLFactor int
 	loadTimeout    time.Duration
 	onRead         func(key string, source Source, stale bool)
-	onError        func(ctx context.Context, err error)
+	onError        func(err error)
 }
 
 // Option configures a Cache.
@@ -47,7 +44,7 @@ func OnRead(onRead func(key string, source Source, stale bool)) Option {
 // stale value may have hidden it. If every caller gave up before the loader
 // failed, it is neither returned nor reported, so a loader that must log its
 // errors should do so itself.
-func OnError(onError func(ctx context.Context, err error)) Option {
+func OnError(onError func(err error)) Option {
 	return func(o *options) { o.onError = onError }
 }
 

@@ -31,8 +31,8 @@ type entry struct {
 	freshUntil, serveUntil time.Time
 }
 
-func (e *entry) fresh(now time.Time) bool  { return e.freshUntil.IsZero() || now.Before(e.freshUntil) }
-func (e *entry) usable(now time.Time) bool { return e.serveUntil.IsZero() || now.Before(e.serveUntil) }
+func (e *entry) fresh(now time.Time) bool  { return now.Before(e.freshUntil) }
+func (e *entry) usable(now time.Time) bool { return now.Before(e.serveUntil) }
 
 type lruItem struct {
 	key   string

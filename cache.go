@@ -119,11 +119,11 @@ func (c *Cache) Get[T any](ctx context.Context, key string, ttl time.Duration, l
 		opt(&read)
 	}
 	f := c.startFlight(ctx, redisKey, ttl, load, read.allowStale)
-	e, source, stale, err := c.wait(ctx, f, read.allowStale)
+	got, err := c.wait(ctx, f, read.allowStale)
 	if err != nil {
 		return zero, err
 	}
-	return c.deliver[T](key, e, source, stale), nil
+	return c.deliver[T](key, got.e, got.source, got.stale), nil
 }
 
 // lookup returns the usable local entry of key that holds a T.
@@ -193,13 +193,14 @@ func (c *Cache) invalidate(redisKey string) {
 // LocalStats returns the usable local entries and the eviction count.
 func (c *Cache) LocalStats() LocalStats { return c.local.stats(c.redisKey("")) }
 
+// report drops failures after Close, which cancels cache-owned work.
 func (c *Cache) report(operation string, err error) {
-	if err == nil || errors.Is(err, ErrClosed) {
+	if err == nil || c.ctx.Err() != nil {
 		return
 	}
 	if c.options.onError != nil {
-		c.options.onError(context.Background(), fmt.Errorf("cache: %s: %w", operation, err))
+		c.options.onError(fmt.Errorf("cache: %s: %w", operation, err))
 		return
 	}
-	slog.Warn("cache operation failed", "operation", operation)
+	slog.Warn("cache operation failed", "operation", operation, "error", err)
 }

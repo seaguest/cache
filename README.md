@@ -76,7 +76,7 @@ TTL must be zero or a non-negative whole number of seconds whose retention calcu
 
 ## Failures and operations
 
-Redis errors go to `OnError`, or to the default logger when no callback is supplied. A loader error is returned to the waiting callers and is reported to `OnError` only when a stale value may have hidden it. If every caller gave up before the loader failed, it is neither returned nor reported, so a loader that must log its errors should do so itself. Local storage remains usable within its deadline during an outage. Pub/Sub is best effort. A disconnected instance may serve stale data within the allowed window. Subscription confirmation clears local storage and detaches earlier loads. This cache is unsuitable for authorization, quotas or other decisions requiring immediate revocation.
+Redis errors go to `OnError`, or to the default logger when no callback is supplied. Failures after `Close` are not reported. A loader error is returned to the waiting callers and is reported to `OnError` only when a stale value may have hidden it. If every caller gave up before the loader failed, it is neither returned nor reported, so a loader that must log its errors should do so itself. Local storage remains usable within its deadline during an outage. Pub/Sub is best effort. A disconnected instance may serve stale data within the allowed window. Subscription confirmation clears local storage and detaches earlier loads. This cache is unsuitable for authorization, quotas or other decisions requiring immediate revocation.
 
 Call `Delete` after the source update commits. It returns its errors and does not report them to `OnError`. A delete error can mean Redis deletion succeeded but publishing failed. Do not repeat the source transaction on that basis. `Disabled(true)` runs the loader on every read and stores nothing, with the same JSON round trip, while `Delete` still invalidates shared data. `Close` stops cache-owned work without closing the application pool; later calls return `ErrClosed`. A user loader that ignores its context cannot be forcibly stopped.
 
@@ -121,7 +121,7 @@ v1.3.0 changes the API and requires Go 1.27.
 | `GetPolicy(GetPolicyReturnExpired)` | default |
 | `GetPolicy(GetPolicyReloadOnExpiry)` | `AllowStale(false)` on each read |
 | `OnMetric` | `OnRead` and `LocalStats` |
-| `OnError` required | `OnError` optional |
+| `OnError(func(ctx, err))`, required | `OnError(func(err))`, optional |
 | `Separator`, `CleanInterval`, `DebugLog` | removed |
 | no `Close` | `Close` |
 
