@@ -189,7 +189,7 @@ func BenchmarkEncodeRecord(b *testing.B) {
 			until := time.UnixMilli(1700000000123)
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := encodeRecord(value, until); err != nil {
+				if _, _, err := encodeRecord(value, until); err != nil {
 					b.Fatal(err)
 				}
 			}

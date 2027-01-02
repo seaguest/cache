@@ -2,7 +2,7 @@
 
 ## Local storage and shared work
 
-Each client maintains a bounded LRU of private snapshots, per-key in-flight loads and a Redis invalidation subscription. A source value is copied before storage and each caller receives an independent copy. The L1 byte budget counts keys and encoded payload sizes. It does not measure the full Go heap overhead. Oversized entries bypass L1.
+Each client maintains a bounded LRU of private snapshots, per-key in-flight loads and a Redis invalidation subscription. An ordinary source value is decoded from the JSON written to Redis before storage, so both tiers hold the same content, and a value that cannot be decoded is stored in neither. A Protobuf message is cloned. Each caller receives an independent copy without JSON work. The L1 byte budget counts keys and encoded payload sizes. It does not measure the full Go heap overhead. Oversized entries bypass L1.
 
 Each waiter can cancel independently. A default-policy waiter can receive a usable stale entry while strict waiters continue waiting for fresh data. A ready fresh result takes precedence and a usable stale result may mask a loader error. After returning, the cache does not access that caller's destination again. Shared work stays registered until its fill finishes. Closing detaches work and signals waiters, but cannot interrupt arbitrary user callbacks.
 

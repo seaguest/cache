@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
+	"net/netip"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -163,6 +166,13 @@ func newTestClient(tb testing.TB) (*client, *fakeStore) {
 	c.metric.prefix = "test:"
 	c.metric.separator = "#"
 	return c, s
+}
+
+// newPeer returns another client that shares store.
+func newPeer(tb testing.TB, store *fakeStore) *client {
+	c, _ := newTestClient(tb)
+	c.rdb = fakeClient(tb, fakeConn{store}.DoContext)
+	return c
 }
 func waitFill(c *client, key string) {
 	c.mu.Lock()
@@ -1251,9 +1261,8 @@ func testNilShape[T any](t *testing.T, seed func() *T, zero func(*T) bool) {
 		t.Fatal(err)
 	}
 	waitFill(writer, "shape")
-	reader, _ := newTestClient(t)
+	reader := newPeer(t, store)
 	defer reader.Close()
-	reader.rdb = fakeClient(t, fakeConn{store}.DoContext)
 	var loads atomic.Int32
 	unexpected := func() (any, error) { loads.Add(1); return seed(), nil }
 	store.mu.Lock()
@@ -1300,7 +1309,7 @@ func TestCachedTypeMismatchPreservesDestination(t *testing.T) {
 func TestEncodeRecordRoundTrip(t *testing.T) {
 	value := map[string][]string{"special": {"<&\u2028>"}, "empty": {}}
 	until := time.UnixMilli(1700000000123)
-	body, err := encodeRecord(value, until)
+	body, _, err := encodeRecord(value, until)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1348,4 +1357,178 @@ func TestDeleteSeparateBudgetsAndCallerDeadline(t *testing.T) {
 			}
 		})
 	}
+}
+
+type privateValue struct {
+	Name  string
+	list  []int
+	index map[string]int
+}
+
+type dashValue struct {
+	Name   string
+	Hidden []int `json:"-"`
+}
+
+type anyValue struct{ Small, Large any }
+
+type protoHolder struct{ V structpb.Value }
+
+type pointerMarshaler struct{ n int }
+
+func (p *pointerMarshaler) MarshalJSON() ([]byte, error) { return json.Marshal(fmt.Sprint(p.n)) }
+func (p *pointerMarshaler) UnmarshalJSON(data []byte) error {
+	var text string
+	if err := json.Unmarshal(data, &text); err != nil {
+		return err
+	}
+	var err error
+	p.n, err = strconv.Atoi(text)
+	return err
+}
+
+type collectionsValue struct {
+	NilList, EmptyList []int
+	NilMap, EmptyMap   map[string]int
+}
+
+// checkReadPaths compares the first read, the L1 hit, a second client's Redis
+// hit and that client's L1 hit with want.
+func checkReadPaths[T any](t *testing.T, load func() any, view func(*T) any, want any) {
+	t.Helper()
+	writer, store := newTestClient(t)
+	defer writer.Close()
+	reader := newPeer(t, store)
+	defer reader.Close()
+	var loads atomic.Int32
+	loader := func() (any, error) { loads.Add(1); return load(), nil }
+	for i, c := range []*client{writer, writer, reader, reader} {
+		dst := new(T)
+		if err := c.GetObject(context.Background(), "key", dst, time.Minute, loader); err != nil {
+			t.Fatalf("read %d: %v", i, err)
+		}
+		waitFill(c, "key")
+		if got := view(dst); !reflect.DeepEqual(got, want) {
+			t.Errorf("read %d: got %#v, want %#v", i, got, want)
+		}
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if loads.Load() != 1 || store.reads != 2 {
+		t.Errorf("loads=%d redis reads=%d", loads.Load(), store.reads)
+	}
+}
+
+func whole[T any](v *T) any { return *v }
+
+func TestEveryReadPathReturnsSameContent(t *testing.T) {
+	const digits = "123456789012345678901234567890"
+	number := func() *big.Int {
+		n, _ := new(big.Int).SetString(digits, 10)
+		return n
+	}
+	t.Run("big-int", func(t *testing.T) {
+		checkReadPaths(t, func() any { return *number() }, func(v *big.Int) any { return v.String() }, digits)
+	})
+	t.Run("big-int-pointer", func(t *testing.T) {
+		checkReadPaths(t, func() any { return number() }, func(v **big.Int) any { return (*v).String() }, digits)
+	})
+	t.Run("netip", func(t *testing.T) {
+		checkReadPaths(t, func() any { return netip.MustParseAddr("10.1.2.3") }, whole[netip.Addr], netip.AddrFrom4([4]byte{10, 1, 2, 3}))
+	})
+	t.Run("private-slice-and-map", func(t *testing.T) {
+		checkReadPaths(t, func() any { return &privateValue{"n", []int{1}, map[string]int{"a": 1}} }, whole[privateValue], privateValue{Name: "n"})
+	})
+	t.Run("json-dash", func(t *testing.T) {
+		checkReadPaths(t, func() any { return &dashValue{"n", []int{1}} }, whole[dashValue], dashValue{Name: "n"})
+	})
+	t.Run("int-in-any", func(t *testing.T) {
+		checkReadPaths(t, func() any { return &anyValue{7, int64(1<<53 + 1)} }, whole[anyValue], anyValue{float64(7), float64(1 << 53)})
+	})
+	t.Run("nested-proto-by-value", func(t *testing.T) {
+		load := func() any {
+			holder := &protoHolder{}
+			holder.V.Kind = &structpb.Value_NumberValue{NumberValue: 2}
+			return reflect.ValueOf(holder).Elem().Interface()
+		}
+		checkReadPaths(t, load, func(v *protoHolder) any { return v.V.GetNumberValue() }, float64(2))
+	})
+	t.Run("pointer-receiver-marshaler", func(t *testing.T) {
+		checkReadPaths(t, func() any { return pointerMarshaler{3} }, whole[pointerMarshaler], pointerMarshaler{3})
+	})
+	t.Run("time-with-zone", func(t *testing.T) {
+		load := func() any {
+			return time.Date(2027, 1, 2, 3, 4, 5, 6, time.FixedZone("named", 5*3600+45*60))
+		}
+		view := func(v *time.Time) any {
+			zone, _ := v.Zone()
+			return []string{v.Format(time.RFC3339Nano), zone}
+		}
+		checkReadPaths(t, load, view, []string{"2027-01-02T03:04:05.000000006+05:45", ""})
+	})
+	t.Run("nil-and-empty", func(t *testing.T) {
+		checkReadPaths(t, func() any {
+			return &collectionsValue{EmptyList: []int{}, EmptyMap: map[string]int{}}
+		}, whole[collectionsValue], collectionsValue{nil, []int{}, nil, map[string]int{}})
+	})
+}
+
+func TestUndecodableValueIsNotStored(t *testing.T) {
+	c, s := newTestClient(t)
+	defer c.Close()
+	// An interface field encodes, but JSON cannot decode into it.
+	type holder struct{ Value fmt.Stringer }
+	dst := holder{Value: time.Second}
+	var loads int
+	loader := func() (any, error) { loads++; return &holder{Value: time.Minute}, nil }
+	for range 2 {
+		err := c.GetObject(context.Background(), "key", &dst, time.Minute, loader)
+		var typeError *json.UnmarshalTypeError
+		if !errors.As(err, &typeError) || dst.Value != time.Second {
+			t.Fatalf("dst=%v err=%v", dst.Value, err)
+		}
+		waitFill(c, "key")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, stored := s.data[c.namespacedKey("key")]
+	if stored || s.fills != 0 || c.mem.get(c.namespacedKey("key")) != nil || loads != 2 {
+		t.Fatalf("stored=%v fills=%d loads=%d", stored, s.fills, loads)
+	}
+}
+
+func TestMutationDuringReadsAndDeletes(t *testing.T) {
+	c, _ := newTestClient(t)
+	defer c.Close()
+	ctx := context.Background()
+	var workers sync.WaitGroup
+	for range 8 {
+		workers.Go(func() {
+			for range 50 {
+				var source *sample
+				var got sample
+				err := c.GetObject(ctx, "key", &got, time.Minute, func() (any, error) {
+					source = &sample{Name: "original", Values: map[string][]int{"n": {1}}}
+					return source, nil
+				})
+				if err != nil || got.Name != "original" || !reflect.DeepEqual(got.Values, map[string][]int{"n": {1}}) {
+					t.Errorf("got=%+v err=%v", got, err)
+					return
+				}
+				got.Values["n"][0] = 2
+				if source != nil {
+					source.Values["n"][0] = 3
+				}
+			}
+		})
+	}
+	workers.Go(func() {
+		for range 50 {
+			if err := c.Delete(ctx, "key"); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	workers.Wait()
 }

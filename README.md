@@ -67,7 +67,13 @@ The cache never closes the supplied client. With `ContextTimeoutEnabled` enabled
 
 ## Values and expiration
 
-Ordinary structs use JSON for Redis and `github.com/seaguest/deepcopy` for local snapshots. Protobuf messages use ProtoJSON and `proto.Clone`. Values must be serializable and support lossless copying. Types with private fields should implement `DeepCopy() any` for local copies. If those fields affect the cached value, they must also survive a JSON round trip. A successful `nil` result resets the destination to its zero value. A Protobuf explicit null remains distinct from a nil message. Non-nil empty collections remain empty.
+Ordinary values use JSON for Redis, and local storage keeps the value decoded from that same JSON, so the first read, a local hit and a Redis hit return the same content. Each local hit returns a `github.com/seaguest/deepcopy` copy without JSON work. Protobuf messages use ProtoJSON and `proto.Clone`. Only what survives a JSON round trip is cached, from the first read on:
+
+- A value that encodes but cannot be decoded, such as one with a non-nil interface field that has methods, returns an error and is not cached.
+- Fields tagged `json:"-"` and unexported fields that JSON omits are reset, also in types that implement `DeepCopy() any`. Values held in `any` take their JSON types, so numbers become `float64` and can lose precision.
+- References in private fields that a custom `UnmarshalJSON` fills from shared state are shared between callers unless the type implements `DeepCopy() any`.
+
+A successful `nil` result resets the destination to its zero value. A Protobuf explicit null remains distinct from a nil message. Non-nil empty collections remain empty.
 
 TTL must be zero or a non-negative whole number of seconds whose retention calculation does not overflow. The load that writes an entry fixes its TTL. Changing TTL or read policy does not extend that entry. Redis retention is `RedisTTLFactor` times TTL, with a default factor of 4. Stale data is not returned after the retention deadline. Factor 1 disables the stale window. With zero TTL Redis retains the record indefinitely and L1 rechecks Redis after at most one minute.
 

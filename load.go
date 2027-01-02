@@ -10,7 +10,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/seaguest/deepcopy"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -216,11 +215,11 @@ func (c *client) loadEntry(key string, target reflect.Type, ttl time.Duration, l
 	if ttl > 0 {
 		freshUntil = now.Add(ttl)
 	}
-	body, err := encodeRecord(value, freshUntil)
+	body, payload, err := encodeRecord(value, freshUntil)
 	if err != nil {
 		return nil, nil, err
 	}
-	snapshot, err := snapshotValue(value)
+	snapshot, err := storedValue(value, payload)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -258,20 +257,20 @@ func (c *client) completeFill(key string, work *load, value *entry, body []byte,
 	}
 }
 
-func snapshotValue(value any) (snapshot any, err error) {
-	defer func() {
-		if v := recover(); v != nil {
-			err = fmt.Errorf("cache: snapshot: %v", v)
-		}
-	}()
+// storedValue returns the value L1 keeps. An ordinary value is decoded from the
+// JSON written to Redis, so an L1 hit and a Redis hit return the same content.
+func storedValue(value any, payload []byte) (any, error) {
 	if value == nil {
 		return nil, nil
 	}
-	v := reflect.ValueOf(value)
-	if m, ok := value.(proto.Message); ok && v.Kind() == reflect.Pointer && !v.IsNil() {
-		return proto.Clone(m), nil
+	if message, ok := value.(proto.Message); ok {
+		return proto.Clone(message), nil
 	}
-	return deepcopy.Copy(value), nil
+	decoded, err := decodeValue(payload, reflect.TypeOf(value))
+	if err != nil {
+		return nil, fmt.Errorf("cache: value does not survive JSON: %w", err)
+	}
+	return decoded, nil
 }
 
 func validateValue(src any, target reflect.Type) error {

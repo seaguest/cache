@@ -12,25 +12,35 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-type record[T any] struct {
-	Value      T     `json:"value"`
-	FreshUntil int64 `json:"fresh_until"`
-	Nil        bool  `json:"nil,omitempty"`
+type record struct {
+	Value      json.RawMessage `json:"value"`
+	FreshUntil int64           `json:"fresh_until"`
+	Nil        bool            `json:"nil,omitempty"`
 }
 
-func encodeRecord(value any, freshUntil time.Time) ([]byte, error) {
-	r := record[any]{Value: value, Nil: value == nil}
+// encodeRecord returns the Redis record and the encoded value it carries.
+func encodeRecord(value any, freshUntil time.Time) (body, payload []byte, err error) {
+	if message, ok := value.(proto.Message); ok {
+		payload, err = protojson.Marshal(message)
+	} else {
+		source := value
+		if v := reflect.ValueOf(value); v.IsValid() && v.Kind() != reflect.Pointer {
+			// Addressable, so MarshalJSON with a pointer receiver is used.
+			p := reflect.New(v.Type())
+			p.Elem().Set(v)
+			source = p.Interface()
+		}
+		payload, err = json.Marshal(source)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	r := record{Value: payload, Nil: value == nil}
 	if !freshUntil.IsZero() {
 		r.FreshUntil = freshUntil.UnixMilli()
 	}
-	if message, ok := value.(proto.Message); ok {
-		payload, err := protojson.Marshal(message)
-		if err != nil {
-			return nil, err
-		}
-		r.Value = json.RawMessage(payload)
-	}
-	return json.Marshal(r)
+	body, err = json.Marshal(r)
+	return body, payload, err
 }
 
 func normalizeValue(value any) any {
@@ -55,7 +65,7 @@ func normalizeValue(value any) any {
 }
 
 func decodeEntry(body []byte, pttl int64, start time.Time, target reflect.Type) (*entry, error) {
-	var raw record[json.RawMessage]
+	var raw record
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("%w: %v", errInvalidRecord, err)
 	}
@@ -64,28 +74,9 @@ func decodeEntry(body []byte, pttl int64, start time.Time, target reflect.Type) 
 	}
 	var value any
 	if !raw.Nil {
-		dst := reflect.New(target)
-		if message, ok := dst.Interface().(proto.Message); ok {
-			if err := protojson.Unmarshal(raw.Value, message); err != nil {
-				return nil, err
-			}
-			value = message
-		} else if target.Kind() == reflect.Pointer {
-			fresh := reflect.New(target.Elem())
-			if message, ok := fresh.Interface().(proto.Message); ok {
-				if err := protojson.Unmarshal(raw.Value, message); err != nil {
-					return nil, err
-				}
-				dst.Elem().Set(fresh)
-			} else if err := json.Unmarshal(raw.Value, dst.Interface()); err != nil {
-				return nil, err
-			}
-			value = dst.Elem().Interface()
-		} else {
-			if err := json.Unmarshal(raw.Value, dst.Interface()); err != nil {
-				return nil, err
-			}
-			value = dst.Elem().Interface()
+		var err error
+		if value, err = decodeValue(raw.Value, target); err != nil {
+			return nil, err
 		}
 	}
 	e := &entry{value: value, size: len(body)}
@@ -107,6 +98,31 @@ func decodeEntry(body []byte, pttl int64, start time.Time, target reflect.Type) 
 		e.freshUntil = e.serveUntil
 	}
 	return e, nil
+}
+
+// decodeValue decodes the encoded value of a record as target.
+func decodeValue(data []byte, target reflect.Type) (any, error) {
+	dst := reflect.New(target)
+	if message, ok := dst.Interface().(proto.Message); ok {
+		if err := protojson.Unmarshal(data, message); err != nil {
+			return nil, err
+		}
+		return message, nil
+	}
+	if target.Kind() == reflect.Pointer {
+		fresh := reflect.New(target.Elem())
+		if message, ok := fresh.Interface().(proto.Message); ok {
+			if err := protojson.Unmarshal(data, message); err != nil {
+				return nil, err
+			}
+			dst.Elem().Set(fresh)
+			return dst.Elem().Interface(), nil
+		}
+	}
+	if err := json.Unmarshal(data, dst.Interface()); err != nil {
+		return nil, err
+	}
+	return dst.Elem().Interface(), nil
 }
 
 var errInvalidRecord = errors.New("cache: invalid record")
