@@ -58,13 +58,10 @@ func (c *Cache) receiveInvalidations(ps *redis.PubSub) error {
 		switch v := msg.(type) {
 		case *redis.Subscription:
 			if v.Kind == "subscribe" {
-				c.mu.Lock()
 				c.local.clear()
-				clear(c.flights)
-				c.mu.Unlock()
 			}
 		case *redis.Message:
-			c.invalidate(v.Payload)
+			c.local.delete(v.Payload)
 		}
 	}
 }

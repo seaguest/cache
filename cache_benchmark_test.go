@@ -78,10 +78,9 @@ func BenchmarkColdBatch(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		key := "cold"
-		c.invalidate(c.redisKey(key))
+		c.local.delete(c.redisKey(key))
 		s.mu.Lock()
 		delete(s.data, c.redisKey(key))
-		delete(s.data, markerKey(c.redisKey(key)))
 		s.mu.Unlock()
 		started, release := make(chan struct{}), make(chan struct{})
 		loader := func(context.Context) (string, error) { loads.Add(1); close(started); <-release; return "value", nil }

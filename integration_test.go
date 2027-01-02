@@ -114,85 +114,42 @@ func waitWatching(t *testing.T, p *redis.Client, c *Cache) {
 	}
 }
 
-func TestRedisDeleteFencesLateLoad(t *testing.T) {
-	for _, writeBeforeOld := range []bool{false, true} {
-		t.Run(fmt.Sprintf("new-write-first=%v", writeBeforeOld), func(t *testing.T) {
-			p := integrationPool(t)
-			ns := fmt.Sprintf("integration-%d", time.Now().UnixNano())
-			makeClient := func() *Cache {
-				return New(p, 64<<20, Namespace(ns), OnError(func(error) {}))
-			}
-			a, b, third := makeClient(), makeClient(), makeClient()
-			defer a.Close()
-			defer b.Close()
-			defer third.Close()
-			waitSubscribers(t, p, a.deleteChannel(), 3)
-			waitWatching(t, p, a)
-			waitWatching(t, p, b)
-			waitWatching(t, p, third)
-			started, release := make(chan struct{}), make(chan struct{})
-			done := make(chan error, 1)
-			go func() {
-				_, err := a.Get(context.Background(), "key", time.Minute, blocked("old", started, release))
-				done <- err
-			}()
-			<-started
-			a.mu.Lock()
-			oldFlight := a.flights[a.redisKey("key")]
-			a.mu.Unlock()
-			if oldFlight == nil {
-				close(release)
-				t.Fatal("missing old load")
-			}
-			if err := b.Delete(context.Background(), "key"); err != nil {
-				close(release)
-				t.Fatal(err)
-			}
-			if writeBeforeOld {
-				fresh, err := b.Get(context.Background(), "key", time.Minute, value("new"))
-				if err != nil {
-					close(release)
-					t.Fatal(err)
-				}
-				if fresh != "new" {
-					t.Fatalf("fresh=%q", fresh)
-				}
-				waitFill(b, "key")
-			}
-			close(release)
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
-			<-oldFlight.done
-			raw, err := p.Get(context.Background(), b.redisKey("key")).Bytes()
-			if !writeBeforeOld {
-				if err != redis.Nil {
-					t.Fatalf("late fill persisted %s: %v", raw, err)
-				}
-			} else {
-				var persisted struct {
-					Value string `json:"value"`
-				}
-				if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.Value != "new" {
-					t.Fatalf("persisted=%s err=%v", raw, err)
-				}
-			}
-			var called atomic.Int32
-			result, err := third.Get(context.Background(), "key", time.Minute, func(context.Context) (string, error) { called.Add(1); return "new", nil })
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantCalls := int32(1)
-			if writeBeforeOld {
-				wantCalls = 0
-			}
-			if result != "new" || called.Load() != wantCalls {
-				t.Fatalf("result=%q loader=%d want=%d", result, called.Load(), wantCalls)
-			}
-			waitFill(third, "key")
-		})
+// Another process's Delete removes the local entry but leaves the running load.
+func TestRedisRemoteDeleteDoesNotDetachLoad(t *testing.T) {
+	p := integrationPool(t)
+	ns := fmt.Sprintf("remote-%d", time.Now().UnixNano())
+	a := New(p, 64<<20, Namespace(ns), OnError(func(error) {}))
+	defer a.Close()
+	b := New(p, 64<<20, Namespace(ns), OnError(func(error) {}))
+	defer b.Close()
+	waitSubscribers(t, p, a.deleteChannel(), 2)
+	waitWatching(t, p, a)
+	waitWatching(t, p, b)
+	started, release := make(chan struct{}), make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Get(context.Background(), "key", time.Minute, blocked("old", started, release))
+		done <- err
+	}()
+	<-started
+	load := inFlight(a, "key")
+	if err := b.Delete(context.Background(), "key"); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	// Messages arrive in order, so the Delete was handled before this one.
+	waitWatching(t, p, a)
+	joined := inFlight(a, "key")
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	<-load.done
+	if joined != load {
+		t.Fatal("remote delete detached the load")
 	}
 }
+
 func TestRedisDisabledDelete(t *testing.T) {
 	p := integrationPool(t)
 	ns := fmt.Sprintf("wire-%d", time.Now().UnixNano())
@@ -219,7 +176,7 @@ func TestRedisDisabledDelete(t *testing.T) {
 	}
 }
 
-func TestRedisResubscribeClearsLocalAndDetachesLoad(t *testing.T) {
+func TestRedisResubscribeClearsLocal(t *testing.T) {
 	p := integrationPool(t)
 	ns := fmt.Sprintf("reconnect-%d", time.Now().UnixNano())
 	c := New(p, 64<<20, Namespace(ns), OnError(func(error) {}))
@@ -227,19 +184,7 @@ func TestRedisResubscribeClearsLocalAndDetachesLoad(t *testing.T) {
 	waitSubscribers(t, p, c.deleteChannel(), 1)
 	waitWatching(t, p, c)
 	c.local.set(c.redisKey("hot"), &entry{value: new("old"), size: 3, freshUntil: time.Now().Add(time.Hour), serveUntil: time.Now().Add(time.Hour)})
-	started, release := make(chan struct{}), make(chan struct{})
-	returned := make(chan error, 1)
-	go func() {
-		_, err := c.Get(context.Background(), "key", time.Minute, blocked("old", started, release))
-		returned <- err
-	}()
-	<-started
-	c.mu.Lock()
-	oldFlight := c.flights[c.redisKey("key")]
-	c.mu.Unlock()
-	_, err := p.Do(context.Background(), "CLIENT", "KILL", "TYPE", "PUBSUB").Result()
-	if err != nil {
-		close(release)
+	if err := p.Do(context.Background(), "CLIENT", "KILL", "TYPE", "PUBSUB").Err(); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -247,16 +192,7 @@ func TestRedisResubscribeClearsLocalAndDetachesLoad(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if c.local.get(c.redisKey("hot")) != nil {
-		close(release)
 		t.Fatal("resubscribe did not clear local cache")
-	}
-	close(release)
-	if err := <-returned; err != nil {
-		t.Fatal(err)
-	}
-	<-oldFlight.done
-	if c.local.get(c.redisKey("key")) != nil {
-		t.Fatal("pre-subscription load installed locally")
 	}
 }
 
@@ -361,214 +297,40 @@ func BenchmarkRedisHit(b *testing.B) {
 	b.ReportMetric(float64(loads.Load())/float64(b.N), "source/op")
 }
 
-func TestPublishedLoadExpiryAndFillMarker(t *testing.T) {
+// A stale or corrupt record is replaced, and the record expires after the
+// retention, or never for TTL 0.
+func TestRedisRecordExpiry(t *testing.T) {
+	p := integrationPool(t)
+	c := New(p, 64<<20, Namespace(fmt.Sprintf("expiry-%d", time.Now().UnixNano())), OnError(func(error) {}))
+	defer c.Close()
+	waitSubscribers(t, p, c.deleteChannel(), 1)
+	waitWatching(t, p, c)
+	stale := fmt.Sprintf(`{"value":"old","fresh_until":%d}`, time.Now().Add(-time.Second).UnixMilli())
 	for _, tc := range []struct {
-		name   string
-		factor int
-		strict bool
-	}{{"strict_freshness", 4, true}, {"default_retention", 1, false}} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := integrationPool(t)
-			c, _ := newTestCache(t)
-			defer c.Close()
-			c.options.namespace = fmt.Sprintf("expired-%s-%d", tc.name, time.Now().UnixNano())
-			c.options.redisTTLFactor = tc.factor
-			entered, releaseFill := make(chan struct{}), make(chan struct{})
-			var checkouts atomic.Int32
-			c.rdb = p.WithTimeout(redisTimeout)
-			c.rdb.AddHook(blockFillHook{entered: entered, release: releaseFill, count: &checkouts})
-			var calls atomic.Int32
-			counted := func(v string) func(context.Context) (string, error) {
-				return func(context.Context) (string, error) { calls.Add(1); return v, nil }
-			}
-			if first, err := c.Get(context.Background(), "key", time.Second, counted("old")); err != nil || first != "old" {
-				t.Fatalf("first=%q err=%v", first, err)
-			}
-			<-entered
-			c.mu.Lock()
-			old := c.flights[c.redisKey("key")]
-			c.mu.Unlock()
-			if joined, err := c.Get(context.Background(), "key", time.Second, counted("unexpected")); err != nil || joined != "old" || calls.Load() != 1 {
-				t.Fatalf("joined=%q calls=%d err=%v", joined, calls.Load(), err)
-			}
-			deadline := old.result.serveUntil
-			if tc.strict {
-				deadline = old.result.freshUntil
-			}
-			if d := time.Until(deadline.Add(20 * time.Millisecond)); d > 0 {
-				<-time.After(d)
-			}
-			started, releaseNew := make(chan struct{}), make(chan struct{})
-			result := make(chan error, 1)
-			var fresh string
-			go func() {
-				v, err := c.Get(context.Background(), "key", time.Second, func(context.Context) (string, error) {
-					calls.Add(1)
-					close(started)
-					<-releaseNew
-					return "new", nil
-				}, AllowStale(!tc.strict))
-				fresh = v
-				result <- err
-			}()
-			<-started
-			c.mu.Lock()
-			newer := c.flights[c.redisKey("key")]
-			c.mu.Unlock()
-			if newer == old {
-				t.Fatal("expired flight reused")
-			}
-			// The old fill resumes first, after freshness expired, and must not
-			// consume the marker held by the new load.
-			close(releaseFill)
-			<-old.done
-			close(releaseNew)
-			if err := <-result; err != nil || fresh != "new" {
-				t.Fatalf("fresh=%q err=%v", fresh, err)
-			}
-			<-newer.done
-			raw, err := p.Get(context.Background(), c.redisKey("key")).Bytes()
-			var persisted struct {
-				Value string `json:"value"`
-			}
-			if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.Value != "new" {
-				t.Fatalf("shared=%s err=%v", raw, err)
-			}
-			c.local.clear()
-			if cold, err := c.Get(context.Background(), "key", time.Second, counted("unexpected")); err != nil || cold != "new" || calls.Load() != 2 {
-				t.Fatalf("cold=%q calls=%d err=%v", cold, calls.Load(), err)
-			}
-		})
-	}
-}
-
-func TestRedisConcurrentFillsFirstWriterWins(t *testing.T) {
-	p := integrationPool(t)
-	ns := fmt.Sprintf("racing-%d", time.Now().UnixNano())
-	makeClient := func() *Cache {
-		c, _ := newTestCache(t)
-		c.options.namespace = ns
-		c.rdb = p.WithTimeout(redisTimeout)
-		return c
-	}
-	a, b, third := makeClient(), makeClient(), makeClient()
-	defer a.Close()
-	defer b.Close()
-	defer third.Close()
-	aStarted, bStarted := make(chan struct{}), make(chan struct{})
-	aRelease, bRelease := make(chan struct{}), make(chan struct{})
-	aDone, bDone := make(chan error, 1), make(chan error, 1)
-	go func() {
-		_, err := a.Get(context.Background(), "k", time.Minute, blocked("late", aStarted, aRelease))
-		aDone <- err
-	}()
-	<-aStarted
-	a.mu.Lock()
-	af := a.flights[a.redisKey("k")]
-	a.mu.Unlock()
-	go func() {
-		_, err := b.Get(context.Background(), "k", time.Minute, blocked("winner", bStarted, bRelease))
-		bDone <- err
-	}()
-	<-bStarted
-	b.mu.Lock()
-	bf := b.flights[b.redisKey("k")]
-	b.mu.Unlock()
-	close(bRelease)
-	if err := <-bDone; err != nil {
-		t.Fatal(err)
-	}
-	<-bf.done
-	close(aRelease)
-	if err := <-aDone; err != nil {
-		t.Fatal(err)
-	}
-	<-af.done
-	if a.local.get(a.redisKey("k")) != nil {
-		t.Fatal("loser installed locally")
-	}
-	raw, err := p.Get(context.Background(), a.redisKey("k")).Bytes()
-	var item struct {
-		Value string `json:"value"`
-	}
-	if err != nil || json.Unmarshal(raw, &item) != nil || item.Value != "winner" {
-		t.Fatalf("shared=%s err=%v", raw, err)
-	}
-	var calls atomic.Int32
-	value, err := third.Get(context.Background(), "k", time.Minute, func(context.Context) (string, error) { calls.Add(1); return "unexpected", nil })
-	if err != nil || value != "winner" || calls.Load() != 0 {
-		t.Fatalf("value=%q calls=%d err=%v", value, calls.Load(), err)
-	}
-}
-
-type blockFillHook struct {
-	entered chan struct{}
-	release chan struct{}
-	count   *atomic.Int32
-}
-
-func (h blockFillHook) DialHook(next redis.DialHook) redis.DialHook { return next }
-func (h blockFillHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return next
-}
-func (h blockFillHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
-	return func(ctx context.Context, cmd redis.Cmder) error {
-		// The first fill attempt by hash. A NOSCRIPT retry follows the release.
-		if cmd.Name() == "evalsha" && cmd.Args()[1] == fillScript.Hash() && h.count.Add(1) == 1 {
-			close(h.entered)
-			<-h.release
-		}
-		return next(ctx, cmd)
-	}
-}
-
-// A Redis that lost its script cache is sent the source again.
-func TestRedisScriptFlushFallsBack(t *testing.T) {
-	p := integrationPool(t)
-	c := New(p, 64<<20, Namespace(fmt.Sprintf("flush-%d", time.Now().UnixNano())), OnError(func(err error) { t.Error(err) }))
-	defer c.Close()
-	// A late subscribe confirmation would detach the load that is waited for.
-	waitSubscribers(t, p, c.deleteChannel(), 1)
-	waitWatching(t, p, c)
-	for _, key := range []string{"before", "after"} {
-		if err := p.ScriptFlush(context.Background()).Err(); err != nil {
+		key, record string
+		ttl         time.Duration
+	}{{"stale", stale, time.Minute}, {"corrupt", "corrupt", time.Minute}, {"permanent", "corrupt", 0}} {
+		if err := p.Set(context.Background(), c.redisKey(tc.key), tc.record, time.Hour).Err(); err != nil {
 			t.Fatal(err)
 		}
-		if v, err := c.Get(context.Background(), key, time.Minute, value(key)); err != nil || v != key {
-			t.Fatalf("value=%q err=%v", v, err)
+		got, err := c.Get(context.Background(), tc.key, tc.ttl, value("new"), AllowStale(false))
+		if err != nil || got != "new" {
+			t.Fatalf("%s: value=%q err=%v", tc.key, got, err)
 		}
-		waitFill(c, key)
-		c.local.clear()
-		if v, err := c.Get(context.Background(), key, time.Minute, unexpected[string]); err != nil || v != key {
-			t.Fatalf("shared value=%q err=%v", v, err)
-		}
-	}
-}
-
-// A record that is stale or corrupt is claimed by the second script call, so
-// the loaded value can replace it.
-func TestRedisRefreshRewritesStaleAndCorruptRecords(t *testing.T) {
-	p := integrationPool(t)
-	c := New(p, 64<<20, Namespace(fmt.Sprintf("refresh-%d", time.Now().UnixNano())), OnError(func(error) {}))
-	defer c.Close()
-	waitSubscribers(t, p, c.deleteChannel(), 1)
-	waitWatching(t, p, c)
-	for key, record := range map[string]string{"stale": `{"value":"old","fresh_until":1}`, "corrupt": `corrupt`} {
-		if err := p.Set(context.Background(), c.redisKey(key), record, time.Minute).Err(); err != nil {
-			t.Fatal(err)
-		}
-		var loads atomic.Int32
-		got, err := c.Get(context.Background(), key, time.Minute, func(context.Context) (string, error) { loads.Add(1); return "new", nil }, AllowStale(false))
-		if err != nil || got != "new" || loads.Load() != 1 {
-			t.Fatalf("%s: value=%q loads=%d err=%v", key, got, loads.Load(), err)
-		}
-		waitFill(c, key)
-		raw, err := p.Get(context.Background(), c.redisKey(key)).Bytes()
+		waitFill(c, tc.key)
+		raw, err := p.Get(context.Background(), c.redisKey(tc.key)).Bytes()
 		var persisted struct {
 			Value string `json:"value"`
 		}
 		if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.Value != "new" {
-			t.Fatalf("%s: shared=%s err=%v", key, raw, err)
+			t.Fatalf("%s: shared=%s err=%v", tc.key, raw, err)
+		}
+		left, err := p.PTTL(context.Background(), c.redisKey(tc.key)).Result()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.ttl == 0 && left != -1 || tc.ttl > 0 && (left <= 3*time.Minute || left > 4*time.Minute) {
+			t.Fatalf("%s: expires in %v", tc.key, left)
 		}
 	}
 }
@@ -670,7 +432,7 @@ func (h countingHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.
 }
 func (h countingHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
-		if cmd.Name() == "evalsha" {
+		if name := cmd.Name(); name == "get" || name == "set" {
 			h.calls.Add(1)
 		}
 		return next(ctx, cmd)
@@ -704,7 +466,9 @@ func TestClientHookAndTimeoutOwnership(t *testing.T) {
 func TestCancelDeleteWaitingForPool(t *testing.T) {
 	for _, mode := range []string{"close", "caller", "close-default", "caller-default"} {
 		t.Run(mode, func(t *testing.T) {
-			p := redis.NewClient(&redis.Options{Network: "unix", Addr: integrationSocket, PoolSize: 1, MaxActiveConns: 1, ContextTimeoutEnabled: !strings.HasSuffix(mode, "-default"), MaxRetries: -1})
+			p := redis.NewClient(&redis.Options{Network: "unix", Addr: integrationSocket, PoolSize: 1, MaxActiveConns: 1, ContextTimeoutEnabled: !strings.HasSuffix(mode, "-default"), MaxRetries: -1,
+				// Delete's pipeline waits in the same pool.
+				PipelinePoolSize: -1})
 			defer p.Close()
 			c := New(p, 64<<20, Namespace(fmt.Sprintf("wait-%d", time.Now().UnixNano())), OnError(func(error) {}))
 			defer c.Close()

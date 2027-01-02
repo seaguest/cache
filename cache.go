@@ -15,6 +15,8 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+const redisTimeout = 100 * time.Millisecond
+
 var (
 	// ErrInvalidTTL indicates a negative, fractional-second, or overflowing TTL.
 	ErrInvalidTTL = errors.New("cache: invalid ttl, must be non-negative whole seconds")
@@ -166,23 +168,21 @@ func (c *Cache) Delete(ctx context.Context, key string) error {
 	if c.ctx.Err() != nil {
 		return ErrClosed
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithTimeout(ctx, redisTimeout)
 	defer cancel()
 	defer context.AfterFunc(c.ctx, cancel)()
 	redisKey := c.redisKey(key)
+	_, err := c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+		p.Del(ctx, redisKey)
+		p.Publish(ctx, c.deleteChannel(), redisKey)
+		return nil
+	})
 	c.invalidate(redisKey)
-	defer c.invalidate(redisKey)
-
-	timed, done := context.WithTimeout(ctx, redisTimeout)
-	defer done()
-	if err := c.rdb.Del(timed, redisKey, markerKey(redisKey)).Err(); err != nil {
-		return err
-	}
-	timed, done = context.WithTimeout(ctx, redisTimeout)
-	defer done()
-	return c.rdb.Publish(timed, c.deleteChannel(), redisKey).Err()
+	return err
 }
 
+// invalidate removes the local entry and detaches the running load, which then
+// stores nothing.
 func (c *Cache) invalidate(redisKey string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

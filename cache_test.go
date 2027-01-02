@@ -34,7 +34,7 @@ type fakeStore struct {
 	failPublish bool
 	calls       int
 	reads       int
-	fills       int
+	sets        int
 }
 type fakeConn struct{ s *fakeStore }
 type fakeHook struct {
@@ -42,27 +42,53 @@ type fakeHook struct {
 }
 
 func (h fakeHook) DialHook(next redis.DialHook) redis.DialHook { return next }
-func (h fakeHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return next
-}
-func (h fakeHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
-	return func(ctx context.Context, cmd redis.Cmder) error {
-		args := cmd.Args()
-		value, err := h.fn(ctx, strings.ToUpper(args[0].(string)), args[1:]...)
-		switch c := cmd.(type) {
-		case *redis.Cmd:
-			c.SetVal(value)
-		case *redis.StatusCmd:
-			if value != nil {
-				c.SetVal(value.(string))
-			}
-		case *redis.IntCmd:
-			if value != nil {
-				c.SetVal(value.(int64))
+func (h fakeHook) ProcessPipelineHook(redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		var first error
+		for _, cmd := range cmds {
+			if err := h.process(ctx, cmd); first == nil {
+				first = err
 			}
 		}
-		cmd.SetErr(err)
-		return err
+		return first
+	}
+}
+func (h fakeHook) ProcessHook(redis.ProcessHook) redis.ProcessHook { return h.process }
+func (h fakeHook) process(ctx context.Context, cmd redis.Cmder) error {
+	args := cmd.Args()
+	value, err := h.fn(ctx, strings.ToUpper(args[0].(string)), args[1:]...)
+	switch c := cmd.(type) {
+	case *redis.StringCmd:
+		if value != nil {
+			c.SetVal(value.(string))
+		}
+	case *redis.StatusCmd:
+		if value != nil {
+			c.SetVal(value.(string))
+		}
+	case *redis.IntCmd:
+		if value != nil {
+			c.SetVal(value.(int64))
+		}
+	}
+	cmd.SetErr(err)
+	return err
+}
+
+// tripHook counts round trips: a pipeline is one.
+type tripHook struct{ trips *atomic.Int32 }
+
+func (h tripHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h tripHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		h.trips.Add(1)
+		return next(ctx, cmd)
+	}
+}
+func (h tripHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		h.trips.Add(1)
+		return next(ctx, cmds)
 	}
 }
 func fakeClient(tb testing.TB, fn func(context.Context, string, ...any) (any, error)) *redis.Client {
@@ -82,24 +108,30 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, 
 	if s.fail {
 		return nil, errors.New("redis unavailable")
 	}
-	get := func(key string) (any, int64) {
-		v, ok := s.data[key]
-		if !ok {
-			return nil, -2
-		}
-		if v.expires.IsZero() {
-			return string(v.data), -1
-		}
-		d := time.Until(v.expires)
-		if d <= 0 {
-			delete(s.data, key)
-			return nil, -2
-		}
-		return string(v.data), d.Milliseconds()
-	}
 	switch cmd {
 	case "PING":
 		return "PONG", nil
+	case "GET":
+		s.reads++
+		key := args[0].(string)
+		v, ok := s.data[key]
+		if !ok || !v.expires.IsZero() && !time.Now().Before(v.expires) {
+			return nil, redis.Nil
+		}
+		return string(v.data), nil
+	case "SET":
+		if s.failSet {
+			return nil, errors.New("write unavailable")
+		}
+		item := fakeValue{data: append([]byte(nil), args[1].([]byte)...)}
+		if len(args) == 4 && args[2] == "ex" {
+			item.expires = time.Now().Add(time.Duration(args[3].(int64)) * time.Second)
+		} else if len(args) != 2 {
+			return nil, fmt.Errorf("unsupported SET %v", args[2:])
+		}
+		s.data[args[0].(string)] = item
+		s.sets++
+		return "OK", nil
 	case "DEL":
 		var n int64
 		for _, x := range args {
@@ -115,46 +147,6 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, 
 			return nil, errors.New("publish unavailable")
 		}
 		return int64(1), nil
-	case "EVALSHA":
-		switch args[0].(string) {
-		case claimScript.Hash():
-			key, mk := args[2].(string), args[3].(string)
-			id, force := args[4].(string), args[6].(bool)
-			if !force {
-				s.reads++
-			}
-			data, ttl := get(key)
-			var marker any
-			if data == nil || force {
-				if v, _ := get(mk); v == nil {
-					s.data[mk] = fakeValue{data: []byte(id), expires: time.Now().Add(time.Hour)}
-				}
-				marker, _ = get(mk)
-			}
-			return []any{marker, data, ttl}, nil
-		case fillScript.Hash():
-			if s.failSet {
-				return nil, errors.New("write unavailable")
-			}
-			key, mk := args[2].(string), args[3].(string)
-			v, _ := get(mk)
-			if v == nil || v.(string) != args[4].(string) {
-				return int64(0), nil
-			}
-			ttl := args[6].(int64)
-			freshUntil := args[7].(int64)
-			if !time.Now().Before(time.UnixMilli(freshUntil)) {
-				return int64(0), nil
-			}
-			delete(s.data, mk)
-			item := fakeValue{data: append([]byte(nil), args[5].([]byte)...)}
-			if ttl > 0 {
-				item.expires = time.UnixMilli(ttl)
-			}
-			s.data[key] = item
-			s.fills++
-			return int64(1), nil
-		}
 	}
 	return nil, fmt.Errorf("unsupported %s", cmd)
 }
@@ -274,37 +266,6 @@ func TestStaleWaiterRespectsDeadlineAndErrorPrecedence(t *testing.T) {
 	}
 }
 
-func TestFillDeadlineIncludesConnectionWait(t *testing.T) {
-	c, s := newTestCache(t)
-	defer c.Close()
-	key := c.redisKey("deadline")
-	s.data[markerKey(key)] = fakeValue{data: []byte("id"), expires: time.Now().Add(time.Hour)}
-	entered, release := make(chan struct{}), make(chan struct{})
-	c.rdb = fakeClient(t, func(ctx context.Context, cmd string, args ...any) (any, error) {
-		close(entered)
-		<-release
-		return fakeConn{s}.DoContext(ctx, cmd, args...)
-	})
-	deadline := time.Now().Add(50 * time.Millisecond)
-	result := make(chan error, 1)
-	go func() {
-		_, err := c.storeRedis(key, "id", []byte(`{"value":"old","fresh_until":1}`), deadline, deadline)
-		result <- err
-	}()
-	<-entered
-	<-time.After(time.Until(deadline) + time.Millisecond)
-	close(release)
-	if err := <-result; err != nil {
-		t.Fatal(err)
-	}
-	s.mu.Lock()
-	_, stored := s.data[key]
-	_, marker := s.data[markerKey(key)]
-	s.mu.Unlock()
-	if stored || !marker {
-		t.Fatalf("expired fill stored=%v marker retained=%v", stored, marker)
-	}
-}
 func TestDeleteCanceledOrClosedDoesNotAcquire(t *testing.T) {
 	c, _ := newTestCache(t)
 	var gets atomic.Int32
@@ -442,15 +403,14 @@ func TestCloseDetachesBlockedLoader(t *testing.T) {
 
 func TestInvalidRecordAndTypeMismatch(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		body    []byte
-		replace bool
+		name string
+		body []byte
 	}{
-		{"malformed", []byte("not-json"), true},
-		{"missing-value", []byte(`{"fresh_until":0}`), true},
-		{"invalid-nil", []byte(`{"value":42,"fresh_until":0,"nil":true}`), true},
-		{"malformed-expiry", []byte(`{"value":42,"fresh_until":"broken"}`), true},
-		{"incompatible", []byte(fmt.Sprintf(`{"value":{"Name":"other"},"fresh_until":%d}`, time.Now().Add(time.Minute).UnixMilli())), false},
+		{"malformed", []byte("not-json")},
+		{"missing-value", []byte(`{"fresh_until":0}`)},
+		{"invalid-nil", []byte(`{"value":42,"fresh_until":0,"nil":true}`)},
+		{"malformed-expiry", []byte(`{"value":42,"fresh_until":"broken"}`)},
+		{"incompatible", []byte(fmt.Sprintf(`{"value":{"Name":"other"},"fresh_until":%d}`, time.Now().Add(time.Minute).UnixMilli()))},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, s := newTestCache(t)
@@ -463,8 +423,8 @@ func TestInvalidRecordAndTypeMismatch(t *testing.T) {
 			s.mu.Lock()
 			body := append([]byte(nil), s.data[key].data...)
 			s.mu.Unlock()
-			if tc.replace == reflect.DeepEqual(body, tc.body) {
-				t.Fatalf("replace=%v body=%s", tc.replace, body)
+			if reflect.DeepEqual(body, tc.body) {
+				t.Fatalf("record not replaced: %s", body)
 			}
 		})
 	}
@@ -510,18 +470,14 @@ func TestEntryDeadlineBoundaries(t *testing.T) {
 	}
 }
 func TestDecodeDeadlineAndZeroTTL(t *testing.T) {
-	now := time.Now()
-	raw := []byte(fmt.Sprintf(`{"value":"v","fresh_until":%d}`, now.Add(time.Minute).UnixMilli()))
-	e, err := decodeEntry[string](raw, 1000, now)
-	if err != nil {
-		t.Fatal(err)
+	until := time.UnixMilli(time.Now().Add(time.Minute).UnixMilli())
+	e, err := decodeEntry[string]([]byte(fmt.Sprintf(`{"value":"v","fresh_until":%d}`, until.UnixMilli())), time.Hour)
+	if err != nil || !e.freshUntil.Equal(until) || !e.serveUntil.Equal(until.Add(time.Hour)) {
+		t.Fatalf("entry=%+v err=%v", e, err)
 	}
-	if !e.serveUntil.Equal(now.Add(time.Second)) || e.freshUntil.After(e.serveUntil) {
-		t.Fatalf("fresh=%v serve=%v", e.freshUntil, e.serveUntil)
-	}
-	zero := []byte(`{"value":"v","fresh_until":0}`)
-	e, err = decodeEntry[string](zero, -1, now)
-	if err != nil || !e.freshUntil.Equal(now.Add(time.Minute)) || !e.serveUntil.Equal(e.freshUntil) {
+	before := time.Now()
+	e, err = decodeEntry[string]([]byte(`{"value":"v","fresh_until":0}`), time.Hour)
+	if err != nil || e.freshUntil.Before(before.Add(localRecheckInterval)) || e.freshUntil.After(time.Now().Add(localRecheckInterval)) || !e.serveUntil.Equal(e.freshUntil) {
 		t.Fatalf("zero=%+v err=%v", e, err)
 	}
 }
@@ -610,7 +566,8 @@ func TestRedisFailureAndWriteFailureRemainAvailable(t *testing.T) {
 		s.mu.Lock()
 		calls := s.calls
 		s.mu.Unlock()
-		if calls != 1 || reports.Load() != 1 {
+		// The read and the write each fail.
+		if calls != 2 || reports.Load() != 2 {
 			t.Fatalf("redis calls=%d reports=%d", calls, reports.Load())
 		}
 		if c.local.get(c.redisKey("k")) == nil {
@@ -842,50 +799,38 @@ func TestCyclicSourceReturnsEncodingError(t *testing.T) {
 	}
 }
 
-func TestFillMarkerLongLoadAndExpiry(t *testing.T) {
-	for _, expired := range []bool{false, true} {
-		t.Run(fmt.Sprintf("expired=%v", expired), func(t *testing.T) {
-			c, s := newTestCache(t)
-			defer c.Close()
-			started, release := make(chan struct{}), make(chan struct{})
-			result := make(chan error, 1)
-			go func() {
-				_, err := c.Get(context.Background(), "slow", time.Hour, blocked("value", started, release))
-				result <- err
-			}()
-			<-started
-			f := inFlight(c, "slow")
-			marker := markerKey(c.redisKey("slow"))
-			s.mu.Lock()
-			v, ok := s.data[marker]
-			if !ok || time.Until(v.expires) < 59*time.Minute {
-				s.mu.Unlock()
-				close(release)
-				t.Fatal("marker does not permit long loads")
-			}
-			if expired {
-				v.expires = time.Now().Add(-time.Second)
-			} else {
-				v.expires = v.expires.Add(-45 * time.Second)
-			}
-			s.data[marker] = v
-			s.mu.Unlock()
-			close(release)
-			if err := <-result; err != nil {
-				t.Fatal(err)
-			}
-			<-f.done
-			s.mu.Lock()
-			_, stored := s.data[c.redisKey("slow")]
-			s.mu.Unlock()
-			local := c.local.get(c.redisKey("slow")) != nil
-			if stored == expired || local == expired {
-				t.Fatalf("expired=%v shared=%v local=%v", expired, stored, local)
-			}
-		})
+// A load that finished but is still writing Redis is joined while its result is
+// fresh, and replaced after.
+func TestCompletedLoadIsReusedWhileFresh(t *testing.T) {
+	c, s := newTestCache(t)
+	defer c.Close()
+	entered, release := make(chan struct{}), make(chan struct{})
+	var sets atomic.Int32
+	c.rdb = fakeClient(t, func(ctx context.Context, cmd string, args ...any) (any, error) {
+		if cmd == "SET" && sets.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return fakeConn{s}.DoContext(context.Background(), cmd, args...)
+	})
+	if got, err := c.Get(context.Background(), "k", time.Minute, value("old")); err != nil || got != "old" {
+		t.Fatalf("got=%q err=%v", got, err)
+	}
+	<-entered
+	old := inFlight(c, "k")
+	if got, err := c.Get(context.Background(), "k", time.Minute, unexpected[string]); err != nil || got != "old" {
+		t.Fatalf("joined=%q err=%v", got, err)
+	}
+	old.result.freshUntil = time.Now().Add(-time.Second)
+	if got := mustGet(t, c, "k", value("new"), AllowStale(false)); got != "new" {
+		t.Fatalf("got=%q", got)
+	}
+	close(release)
+	<-old.done
+	if got := mustGet(t, c, "k", unexpected[string]); got != "new" {
+		t.Fatalf("the replaced load stored locally: %q", got)
 	}
 }
-
 func TestLocalLRUCapacityAndReload(t *testing.T) {
 	c, _ := newTestCache(t)
 	defer c.Close()
@@ -988,49 +933,21 @@ func TestEncodeRecordRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry, err := decodeEntry[map[string][]string](body, int64(time.Hour/time.Millisecond), until.Add(-time.Minute))
+	entry, err := decodeEntry[map[string][]string](body, time.Hour)
 	if err != nil || !reflect.DeepEqual(*entry.value.(*map[string][]string), value) || !entry.freshUntil.Equal(until) {
 		t.Fatalf("entry=%+v err=%v", entry, err)
 	}
 }
 
-func TestDeleteSeparateBudgetsAndCallerDeadline(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		deadline time.Duration
-		wantErr  bool
-	}{
-		{"separate", 0, false}, {"caller_deadline", 110 * time.Millisecond, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c, _ := newTestCache(t)
-			defer c.Close()
-			var calls atomic.Int32
-			c.rdb = fakeClient(t, func(ctx context.Context, cmd string, args ...any) (any, error) {
-				if cmd == "PING" {
-					return "PONG", nil
-				}
-				calls.Add(1)
-				timer := time.NewTimer(70 * time.Millisecond)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					return int64(1), nil
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
-			})
-			ctx := context.Background()
-			if tc.deadline > 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
-				defer cancel()
-			}
-			err := c.Delete(ctx, "key")
-			if (err != nil) != tc.wantErr || calls.Load() != 2 {
-				t.Fatalf("err=%v calls=%d", err, calls.Load())
-			}
-		})
+func TestDeleteIsBoundedByRedisTimeout(t *testing.T) {
+	c, _ := newTestCache(t)
+	defer c.Close()
+	c.rdb = fakeClient(t, func(ctx context.Context, _ string, _ ...any) (any, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	if err := c.Delete(context.Background(), "key"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
 	}
 }
 
@@ -1162,8 +1079,8 @@ func TestUndecodableValueIsNotStored(t *testing.T) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, stored := s.data[c.redisKey("key")]
-	if stored || s.fills != 0 || c.local.get(c.redisKey("key")) != nil || loads != 2 {
-		t.Fatalf("stored=%v fills=%d loads=%d", stored, s.fills, loads)
+	if stored || s.sets != 0 || c.local.get(c.redisKey("key")) != nil || loads != 2 {
+		t.Fatalf("stored=%v sets=%d loads=%d", stored, s.sets, loads)
 	}
 }
 
@@ -1223,7 +1140,7 @@ func blocked[T any](v T, started, release chan struct{}) func(context.Context) (
 	return func(context.Context) (T, error) { close(started); <-release; return v, nil }
 }
 
-// mustGet reads key and waits for the fill.
+// mustGet reads key and waits for the load to be stored.
 func mustGet[T any](t testing.TB, c *Cache, key string, load func(context.Context) (T, error), opts ...GetOption) T {
 	t.Helper()
 	v, err := c.Get(context.Background(), key, time.Minute, load, opts...)
@@ -1456,20 +1373,23 @@ func TestLoaderErrorReportedOnlyWithStaleValue(t *testing.T) {
 	}
 }
 
-// A script is one Redis round trip.
+// A pipeline is one Redis round trip.
 func TestRedisRoundTrips(t *testing.T) {
 	c, s := newTestCache(t)
 	defer c.Close()
+	var trips atomic.Int32
+	c.rdb = redis.NewClient(&redis.Options{Addr: "unused", ContextTimeoutEnabled: true})
+	defer c.rdb.Close()
+	c.rdb.AddHook(tripHook{&trips})
+	c.rdb.AddHook(fakeHook{fn: fakeConn{s}.DoContext})
 	key := c.redisKey("k")
-	// get reads "k" past the local tier and returns the commands it cost,
-	// including the fill. A stale read returns before its refresh, whose loader
+	// get reads "k" past the local tier and returns the round trips it cost,
+	// including the write. A stale read returns before its refresh, whose loader
 	// is held until then so that the stale value is the one returned.
-	get := func(want string) int {
+	get := func(want string) int32 {
 		t.Helper()
 		c.local.clear()
-		s.mu.Lock()
-		before := s.calls
-		s.mu.Unlock()
+		trips.Store(0)
 		release := make(chan struct{})
 		if want != "old" {
 			close(release)
@@ -1485,63 +1405,31 @@ func TestRedisRoundTrips(t *testing.T) {
 			close(release)
 		}
 		waitFill(c, "k")
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.calls - before
+		return trips.Load()
 	}
-	put := func(record string) {
+	put := func(record fakeValue) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.data[key] = fakeValue{data: []byte(record), expires: time.Now().Add(time.Minute)}
+		s.data[key] = record
 	}
 	if n := get("loaded"); n != 2 {
-		t.Errorf("miss: round trips=%d, want claim and fill", n)
+		t.Errorf("miss: round trips=%d, want read and write", n)
 	}
 	if n := get("loaded"); n != 1 {
 		t.Errorf("fresh hit: round trips=%d, want one", n)
 	}
-	// The stale value is returned while the refresh is still running.
-	put(`{"value":"old","fresh_until":1}`)
-	if n := get("old"); n != 3 {
-		t.Errorf("stale refresh: round trips=%d, want read, claim and fill", n)
+	put(staleRecord("old"))
+	if n := get("old"); n != 2 {
+		t.Errorf("stale refresh: round trips=%d, want read and write", n)
 	}
-	put(`corrupt`)
-	if n := get("loaded"); n != 3 {
-		t.Errorf("corrupt record: round trips=%d, want read, claim and fill", n)
+	put(fakeValue{data: []byte("corrupt")})
+	if n := get("loaded"); n != 2 {
+		t.Errorf("corrupt record: round trips=%d, want read and write", n)
 	}
-}
-
-// Waiters get a stale Redis value without waiting for the claim that follows.
-func TestStaleRedisValueIsOfferedBeforeSecondClaim(t *testing.T) {
-	c, s := newTestCache(t)
-	defer c.Close()
-	s.data[c.redisKey("k")] = staleRecord("old")
-	entered, release := make(chan struct{}), make(chan struct{})
-	c.rdb = fakeClient(t, func(ctx context.Context, cmd string, args ...any) (any, error) {
-		if args[0] == claimScript.Hash() && args[6] == true {
-			close(entered)
-			<-release
-		}
-		return fakeConn{s}.DoContext(ctx, cmd, args...)
-	})
-	result := make(chan string, 1)
-	go func() {
-		got, err := c.Get(context.Background(), "k", time.Minute, value("new"))
-		result <- fmt.Sprint(got, " ", err)
-	}()
-	defer func() {
-		close(release)
-		waitFill(c, "k")
-	}()
-	select {
-	case got := <-result:
-		if got != "old <nil>" {
-			t.Fatalf("got=%q", got)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("stale value waited for the second claim")
+	trips.Store(0)
+	if err := c.Delete(context.Background(), "k"); err != nil || trips.Load() != 1 {
+		t.Errorf("delete: round trips=%d err=%v, want one", trips.Load(), err)
 	}
-	<-entered
 }
 
 // Close cancels cache-owned work, which is not a failure to report.
@@ -1620,7 +1508,7 @@ func TestDefaultLoggerIncludesError(t *testing.T) {
 	}
 }
 
-// Records are shared with other versions during a rollout.
+// Records are shared with other processes during a rollout.
 func TestRedisRecordBytes(t *testing.T) {
 	c, s := newTestCache(t)
 	defer c.Close()
@@ -1649,16 +1537,6 @@ func TestRedisRecordBytes(t *testing.T) {
 		_, err := c.Get(ctx, "proto", 0, value(structpb.NewStringValue("text")))
 		return err
 	})
-}
-
-func TestForeignMarkerRejectsFill(t *testing.T) {
-	c, s := newTestCache(t)
-	defer c.Close()
-	key := c.redisKey("k")
-	s.data[markerKey(key)] = fakeValue{data: []byte("other")}
-	if accepted, err := c.storeRedis(key, "ours", []byte("x"), time.Now().Add(time.Minute), time.Now().Add(time.Minute)); err != nil || accepted {
-		t.Fatalf("accepted=%v err=%v", accepted, err)
-	}
 }
 
 func TestAllowStalePerRead(t *testing.T) {

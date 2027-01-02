@@ -77,13 +77,15 @@ func storedValue[T any](value T, payload []byte) (*T, error) {
 	return decoded, nil
 }
 
-func decodeEntry[T any](body []byte, pttl int64, start time.Time) (*entry, error) {
+// decodeEntry decodes a record that may be served stale for staleFor after it
+// stops being fresh.
+func decodeEntry[T any](body []byte, staleFor time.Duration) (*entry, error) {
 	var raw record
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("%w: %v", errInvalidRecord, err)
+		return nil, fmt.Errorf("cache: invalid record: %w", err)
 	}
 	if raw.Value == nil || (raw.Nil && string(raw.Value) != "null") {
-		return nil, errInvalidRecord
+		return nil, errors.New("cache: invalid record")
 	}
 	value := new(T)
 	if !raw.Nil {
@@ -93,22 +95,13 @@ func decodeEntry[T any](body []byte, pttl int64, start time.Time) (*entry, error
 		}
 	}
 	e := &entry{value: value, size: len(body)}
-	// PTTL comes from the script that read the value, so it is -1 when the key
-	// has no expiry and otherwise the time left.
-	if pttl >= 0 {
-		e.serveUntil = start.Add(time.Duration(pttl) * time.Millisecond)
-		// fresh_until is the writer's clock, so it may pass the retention.
-		e.freshUntil = e.serveUntil
-		if t := time.UnixMilli(raw.FreshUntil); raw.FreshUntil != 0 && t.Before(e.serveUntil) {
-			e.freshUntil = t
-		}
-		return e, nil
+	if raw.FreshUntil == 0 {
+		e.freshUntil = time.Now().Add(localRecheckInterval)
+		e.serveUntil = e.freshUntil
+	} else {
+		e.freshUntil = time.UnixMilli(raw.FreshUntil)
+		e.serveUntil = e.freshUntil.Add(staleFor)
 	}
-	if raw.FreshUntil != 0 {
-		return nil, errors.New("cache: expiring entry has no Redis expiry")
-	}
-	e.freshUntil = start.Add(localRecheckInterval)
-	e.serveUntil = e.freshUntil
 	return e, nil
 }
 
@@ -128,5 +121,3 @@ func decodeValue[T any](data []byte) (*T, error) {
 	}
 	return value, nil
 }
-
-var errInvalidRecord = errors.New("cache: invalid record")
