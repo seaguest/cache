@@ -193,7 +193,9 @@ func (c *Cache) invalidate(redisKey string) {
 // LocalStats returns the usable local entries and the eviction count.
 func (c *Cache) LocalStats() LocalStats { return c.local.stats(c.redisKey("")) }
 
-// report drops failures after Close, which cancels cache-owned work.
+// report drops every failure once Close was called, including one that happened
+// just before it and was not reported yet. Close cancels cache-owned work, and
+// the resulting errors are not failures.
 func (c *Cache) report(operation string, err error) {
 	if err == nil || c.ctx.Err() != nil {
 		return

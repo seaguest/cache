@@ -545,6 +545,34 @@ func TestRedisScriptFlushFallsBack(t *testing.T) {
 	}
 }
 
+// A record that is stale or corrupt is claimed by the second script call, so
+// the loaded value can replace it.
+func TestRedisRefreshRewritesStaleAndCorruptRecords(t *testing.T) {
+	p := integrationPool(t)
+	c := New(p, 64<<20, Namespace(fmt.Sprintf("refresh-%d", time.Now().UnixNano())), OnError(func(error) {}))
+	defer c.Close()
+	waitSubscribers(t, p, c.deleteChannel(), 1)
+	waitWatching(t, p, c)
+	for key, record := range map[string]string{"stale": `{"value":"old","fresh_until":1}`, "corrupt": `corrupt`} {
+		if err := p.Set(context.Background(), c.redisKey(key), record, time.Minute).Err(); err != nil {
+			t.Fatal(err)
+		}
+		var loads atomic.Int32
+		got, err := c.Get(context.Background(), key, time.Minute, func(context.Context) (string, error) { loads.Add(1); return "new", nil }, AllowStale(false))
+		if err != nil || got != "new" || loads.Load() != 1 {
+			t.Fatalf("%s: value=%q loads=%d err=%v", key, got, loads.Load(), err)
+		}
+		waitFill(c, key)
+		raw, err := p.Get(context.Background(), c.redisKey(key)).Bytes()
+		var persisted struct {
+			Value string `json:"value"`
+		}
+		if err != nil || json.Unmarshal(raw, &persisted) != nil || persisted.Value != "new" {
+			t.Fatalf("%s: shared=%s err=%v", key, raw, err)
+		}
+	}
+}
+
 func TestPoolExhaustionFallsBack(t *testing.T) {
 	p := redis.NewClient(&redis.Options{Network: "unix", Addr: integrationSocket, PoolSize: 1, MaxActiveConns: 1, PoolTimeout: time.Second, ContextTimeoutEnabled: true, MaxRetries: -1})
 	defer p.Close()

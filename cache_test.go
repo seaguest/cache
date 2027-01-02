@@ -1511,6 +1511,39 @@ func TestRedisRoundTrips(t *testing.T) {
 	}
 }
 
+// Waiters get a stale Redis value without waiting for the claim that follows.
+func TestStaleRedisValueIsOfferedBeforeSecondClaim(t *testing.T) {
+	c, s := newTestCache(t)
+	defer c.Close()
+	s.data[c.redisKey("k")] = staleRecord("old")
+	entered, release := make(chan struct{}), make(chan struct{})
+	c.rdb = fakeClient(t, func(ctx context.Context, cmd string, args ...any) (any, error) {
+		if args[0] == claimScript.Hash() && args[6] == true {
+			close(entered)
+			<-release
+		}
+		return fakeConn{s}.DoContext(ctx, cmd, args...)
+	})
+	result := make(chan string, 1)
+	go func() {
+		got, err := c.Get(context.Background(), "k", time.Minute, value("new"))
+		result <- fmt.Sprint(got, " ", err)
+	}()
+	defer func() {
+		close(release)
+		waitFill(c, "k")
+	}()
+	select {
+	case got := <-result:
+		if got != "old <nil>" {
+			t.Fatalf("got=%q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stale value waited for the second claim")
+	}
+	<-entered
+}
+
 // Close cancels cache-owned work, which is not a failure to report.
 func TestCloseReportsNothing(t *testing.T) {
 	countReports := func(t *testing.T, c *Cache) *atomic.Int32 {

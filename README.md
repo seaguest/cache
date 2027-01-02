@@ -76,7 +76,7 @@ TTL must be zero or a non-negative whole number of seconds whose retention calcu
 
 ## Failures and operations
 
-Redis errors go to `OnError`, or to the default logger when no callback is supplied. Failures after `Close` are not reported. A loader error is returned to the waiting callers and is reported to `OnError` only when a stale value may have hidden it. If every caller gave up before the loader failed, it is neither returned nor reported, so a loader that must log its errors should do so itself. Local storage remains usable within its deadline during an outage. Pub/Sub is best effort. A disconnected instance may serve stale data within the allowed window. Subscription confirmation clears local storage and detaches earlier loads. This cache is unsuitable for authorization, quotas or other decisions requiring immediate revocation.
+Redis errors go to `OnError`, or to the default logger when no callback is supplied. Once `Close` is called nothing more is reported, including a failure that happened just before it and had not been reported yet. A loader error is returned to the waiting callers and is reported to `OnError` only when a stale value may have hidden it. If every caller gave up before the loader failed, it is neither returned nor reported, so a loader that must log its errors should do so itself. Local storage remains usable within its deadline during an outage. Pub/Sub is best effort. A disconnected instance may serve stale data within the allowed window. Subscription confirmation clears local storage and detaches earlier loads. This cache is unsuitable for authorization, quotas or other decisions requiring immediate revocation.
 
 Call `Delete` after the source update commits. It returns its errors and does not report them to `OnError`. A delete error can mean Redis deletion succeeded but publishing failed. Do not repeat the source transaction on that basis. `Disabled(true)` runs the loader on every read and stores nothing, with the same JSON round trip, while `Delete` still invalidates shared data. `Close` stops cache-owned work without closing the application pool; later calls return `ErrClosed`. A user loader that ignores its context cannot be forcibly stopped.
 
@@ -124,5 +124,7 @@ v1.3.0 changes the API and requires Go 1.27.
 | `OnError(func(ctx, err))`, required | `OnError(func(err))`, optional |
 | `Separator`, `CleanInterval`, `DebugLog` | removed |
 | no `Close` | `Close` |
+
+Redis scripts run through `EVALSHA`, with `EVAL` as the fallback when Redis does not have a script, so a Redis user restricted by per-command ACLs must be allowed both.
 
 The Redis record format also differs from v1.2, so do not let v1.2 and v1.3.0 processes share a namespace. A v1.2 process returns an error when it reads a v1.3.0 record, a v1.3.0 process reloads and overwrites a v1.2 record, and a v1.2 `Delete` does not stop a delayed v1.3.0 fill. With separate namespaces, a `Delete` on one side does not invalidate the other.
