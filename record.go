@@ -1,123 +1,65 @@
 package cache
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"reflect"
 	"time"
 
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
+// A record is the time it stops being fresh, as 8 bytes of big-endian Unix
+// milliseconds (0 = never), followed by the value: JSON, or Protobuf when T is a
+// pointer message.
+const headerSize = 8
+
+// nilMessage is the payload of a nil Protobuf message. No message encodes to it,
+// because field number 0 is invalid; an empty message encodes to nothing.
+const nilMessage = "\x00"
+
 var protoMessage = reflect.TypeFor[proto.Message]()
 
-type record struct {
-	Value      json.RawMessage `json:"value"`
-	FreshUntil int64           `json:"fresh_until"`
-	Nil        bool            `json:"nil,omitempty"`
-}
+func isMessage(t reflect.Type) bool { return t.Kind() == reflect.Pointer && t.Implements(protoMessage) }
 
-// encodeRecord returns the Redis record and the encoded value it carries.
-func encodeRecord(value any, freshUntil time.Time) (body, payload []byte, err error) {
-	null := isNil(value)
-	if null {
-		value = nil
+func encode[T any](value T, ttl time.Duration) ([]byte, error) {
+	var freshUntil int64
+	if ttl > 0 {
+		freshUntil = time.Now().Add(ttl).UnixMilli()
 	}
-	if message, ok := value.(proto.Message); ok {
-		payload, err = protojson.Marshal(message)
-	} else {
-		source := value
-		if v := reflect.ValueOf(value); v.IsValid() && v.Kind() != reflect.Pointer {
-			// Addressable, so MarshalJSON with a pointer receiver is used.
-			p := reflect.New(v.Type())
-			p.Elem().Set(v)
-			source = p.Interface()
+	record := binary.BigEndian.AppendUint64(nil, uint64(freshUntil))
+	if isMessage(reflect.TypeFor[T]()) {
+		message := any(value).(proto.Message)
+		if !message.ProtoReflect().IsValid() {
+			return append(record, nilMessage...), nil
 		}
-		payload, err = json.Marshal(source)
+		return proto.MarshalOptions{}.MarshalAppend(record, message)
 	}
-	if err != nil {
-		return nil, nil, err
-	}
-	r := record{Value: payload, Nil: null}
-	if !freshUntil.IsZero() {
-		r.FreshUntil = freshUntil.UnixMilli()
-	}
-	body, err = json.Marshal(r)
-	return body, payload, err
+	// Through the pointer, a MarshalJSON with a pointer receiver is used.
+	payload, err := json.Marshal(&value)
+	return append(record, payload...), err
 }
 
-// isNil reports whether value is recorded as nil.
-func isNil(value any) bool {
-	v := reflect.ValueOf(value)
-	switch v.Kind() {
-	case reflect.Invalid:
-		return true
-	case reflect.Pointer, reflect.Map, reflect.Slice:
-		return v.IsNil()
+func isStale(record []byte) (bool, error) {
+	if len(record) < headerSize {
+		return false, errors.New("invalid record")
 	}
-	return false
+	freshUntil := int64(binary.BigEndian.Uint64(record))
+	return freshUntil != 0 && time.Now().UnixMilli() >= freshUntil, nil
 }
 
-// storedValue returns the value the local tier keeps. An ordinary value is
-// decoded from the JSON written to Redis, so a local hit and a Redis hit return
-// the same content.
-func storedValue[T any](value T, payload []byte) (*T, error) {
-	if isNil(value) {
-		return new(T), nil
-	}
-	if reflect.TypeFor[T]().Implements(protoMessage) {
-		return new(clone(&value)), nil
-	}
-	decoded, err := decodeValue[T](payload)
-	if err != nil {
-		return nil, fmt.Errorf("cache: value does not survive JSON: %w", err)
-	}
-	return decoded, nil
-}
-
-// decodeEntry decodes a record that may be served stale for staleFor after it
-// stops being fresh.
-func decodeEntry[T any](body []byte, staleFor time.Duration) (*entry, error) {
-	var raw record
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("cache: invalid record: %w", err)
-	}
-	if raw.Value == nil || (raw.Nil && string(raw.Value) != "null") {
-		return nil, errors.New("cache: invalid record")
-	}
-	value := new(T)
-	if !raw.Nil {
-		var err error
-		if value, err = decodeValue[T](raw.Value); err != nil {
-			return nil, err
+// decode returns a new value on each call, so every caller owns its result.
+func decode[T any](record []byte) (value T, err error) {
+	payload := record[headerSize:]
+	if t := reflect.TypeFor[T](); isMessage(t) {
+		if string(payload) == nilMessage {
+			return value, nil
 		}
+		value = reflect.New(t.Elem()).Interface().(T)
+		err = proto.Unmarshal(payload, any(value).(proto.Message))
+		return value, err
 	}
-	e := &entry{value: value, size: len(body)}
-	if raw.FreshUntil == 0 {
-		e.freshUntil = time.Now().Add(localRecheckInterval)
-		e.serveUntil = e.freshUntil
-	} else {
-		e.freshUntil = time.UnixMilli(raw.FreshUntil)
-		e.serveUntil = e.freshUntil.Add(staleFor)
-	}
-	return e, nil
-}
-
-// decodeValue decodes the encoded value of a record as T.
-func decodeValue[T any](data []byte) (*T, error) {
-	value := new(T)
-	if t := reflect.TypeFor[T](); t.Kind() == reflect.Pointer && t.Implements(protoMessage) {
-		message := reflect.New(t.Elem()).Interface()
-		if err := protojson.Unmarshal(data, message.(proto.Message)); err != nil {
-			return nil, err
-		}
-		*value = message.(T)
-		return value, nil
-	}
-	if err := json.Unmarshal(data, value); err != nil {
-		return nil, err
-	}
-	return value, nil
+	err = json.Unmarshal(payload, &value)
+	return value, err
 }

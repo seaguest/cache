@@ -19,7 +19,7 @@ func Namespace(namespace string) Option {
 	return func(o *options) { o.namespace = namespace }
 }
 
-// Disabled bypasses cache reads while preserving Delete.
+// Disabled calls the loader on every Get and stores nothing. Delete still works.
 func Disabled(disabled bool) Option {
 	return func(o *options) { o.disabled = disabled }
 }
@@ -39,11 +39,8 @@ func OnRead(onRead func(key string, source Source, stale bool)) Option {
 	return func(o *options) { o.onRead = onRead }
 }
 
-// OnError registers a background and infrastructure error callback. A loader
-// error is returned to the waiting callers and is reported here only when a
-// stale value may have hidden it. If every caller gave up before the loader
-// failed, it is neither returned nor reported, so a loader that must log its
-// errors should do so itself.
+// OnError registers a callback for Redis, record and load errors. Each failed
+// load is reported once and also returned to the callers that wait for it.
 func OnError(onError func(err error)) Option {
 	return func(o *options) { o.onError = onError }
 }
