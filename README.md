@@ -23,7 +23,7 @@ defer c.Close()
 
 The library sets no Redis timeouts of its own. Choose them here; the go-redis defaults are seconds and include retries.
 
-The second argument of `New` bounds the local tier by the size of its keys and encoded values plus a fixed cost per entry; an entry above the bound is not stored, and 0 keeps nothing. When the tier is full, entries not read recently go first. A value is kept locally while it may be served, fresh or stale, and at most for one minute; a stale one is returned from memory while it is refreshed. `LocalStats` lists the entries. `Close` ends the subscription to invalidations; close the cache before the client.
+The second argument of `New` bounds the local tier by the size of its keys and encoded values plus a fixed cost per entry; an entry above the bound is not stored, and 0 keeps nothing. When the tier is full, entries not read recently go first. A value that was fresh when it was loaded or read is kept locally until the end of its stale window and at most for one minute; once stale, it is returned from memory while it is refreshed. A value that is already stale when read from Redis is returned but not kept locally. `LocalStats` lists the entries. `Close` ends the subscription to invalidations; close the cache before the client.
 
 ## Use
 

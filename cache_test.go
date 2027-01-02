@@ -495,31 +495,33 @@ func TestLocalSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	one := cost("p:0", record)
+	key := func(i int) string { return fmt.Sprintf("p:%03d", i) } // all cost the same
+	one := cost(key(0), record)
 	later := time.Now().Add(time.Hour)
 	l := newLocal(3 * one)
 	for i := range 3 {
-		l.set(fmt.Sprint("p:", i), record, later)
+		l.set(key(i), record, later)
 	}
-	l.get("p:1")
-	for i := 3; i < 5; i++ {
-		l.set(fmt.Sprint("p:", i), record, later)
+	l.get(key(1))
+	// Many rounds: map order alone spares the entry in use only by chance.
+	for i := 3; i < 103; i++ {
+		l.set(key(i), record, later)
 		if l.bytes != 3*one || len(l.items) != 3 {
 			t.Fatal(l.bytes, len(l.items))
 		}
-		l.get("p:1")
+		l.get(key(1))
 	}
-	if l.get("p:1") == nil {
+	if l.get(key(1)) == nil {
 		t.Fatal("evicted the entry in use")
 	}
-	if entries := l.entries("p:"); len(entries) != 3 || entries[0].Bytes != one || len(entries[0].Key) != 1 {
+	if entries := l.entries("p:"); len(entries) != 3 || entries[0].Bytes != one || len(entries[0].Key) != 3 {
 		t.Fatal(entries)
 	}
-	l.set("p:1", make([]byte, 3*one), later)
-	if l.get("p:1") != nil || l.bytes != 2*one {
+	l.set(key(1), make([]byte, 3*one), later)
+	if l.get(key(1)) != nil || l.bytes != 2*one {
 		t.Fatal("kept an entry above the limit", l.bytes)
 	}
-	l.delete("p:4")
+	l.delete(key(102))
 	l.clear()
 	if l.bytes != 0 || len(l.items) != 0 {
 		t.Fatal(l.bytes)
