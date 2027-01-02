@@ -91,7 +91,7 @@ func integrationCache(t *testing.T) *Cache {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.local.set("default:probe", record)
+	c.keep("default:probe", record, 0)
 	eventually(t, func() bool {
 		return rdb.Publish(ctx, c.channel(), "default:probe").Err() == nil && len(c.LocalStats()) == 0
 	})

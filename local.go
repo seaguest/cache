@@ -1,7 +1,6 @@
 package cache
 
 import (
-	"encoding/binary"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,7 +26,7 @@ type item struct {
 	used    atomic.Bool // read since eviction last passed over it
 }
 
-// local is the process-local tier: fresh records, bounded by their size.
+// local is the process-local tier: records, bounded by their size.
 type local struct {
 	mu              sync.RWMutex
 	items           map[string]*item
@@ -54,13 +53,8 @@ func (l *local) get(key string) []byte {
 	return it.record
 }
 
-// set keeps record, which the caller knows to be fresh, until it turns stale
-// and at most for localLifetime.
-func (l *local) set(key string, record []byte) {
-	lifetime := localLifetime
-	if freshUntil := int64(binary.BigEndian.Uint64(record)); freshUntil != 0 {
-		lifetime = min(lifetime, time.Until(time.UnixMilli(freshUntil)))
-	}
+// set keeps record until expires.
+func (l *local) set(key string, record []byte, expires time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.remove(key)
@@ -80,7 +74,7 @@ func (l *local) set(key string, record []byte) {
 			}
 		}
 	}
-	l.items[key] = &item{record: record, expires: time.Now().Add(lifetime)}
+	l.items[key] = &item{record: record, expires: expires}
 	l.bytes += size
 }
 

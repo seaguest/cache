@@ -2,94 +2,63 @@ package cache
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
-
-	"github.com/redis/go-redis/v9"
 )
 
-// flight is the one read and load of a key that its concurrent callers share.
-// staleRecord is set before staleReady closes; record, source and err before
-// done closes.
+// flight is the one load of a key that its concurrent callers share. record,
+// source and err are set before done closes.
 type flight struct {
-	staleReady, done    chan struct{}
-	staleRecord, record []byte
-	source              Source
-	err                 error
+	done   chan struct{}
+	record []byte
+	source Source
+	err    error
 }
 
 // join returns the flight of redisKey, starting it if there is none. The flight
-// is detached from the cancellation of the caller that started it. With skipRead
-// it loads without reading Redis first.
-func (c *Cache) join[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error), skipRead bool) *flight {
+// is detached from the cancellation of the caller that started it.
+//
+// A caller may have read just before an earlier flight ended. With recheck, a
+// fresh record that such a flight left locally is returned instead of loading
+// again. With reread, the flight reads Redis before it loads.
+func (c *Cache) join[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error), recheck, reread bool) *flight {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	f := c.flights[redisKey]
-	if f == nil {
-		f = &flight{staleReady: make(chan struct{}), done: make(chan struct{})}
-		c.flights[redisKey] = f
-		go c.run(context.WithoutCancel(ctx), redisKey, ttl, load, skipRead, f)
+	if f := c.flights[redisKey]; f != nil {
+		return f
 	}
+	f := &flight{done: make(chan struct{})}
+	if recheck {
+		if record := c.local.get(redisKey); record != nil {
+			if stale, err := isStale(record); err == nil && !stale {
+				f.record, f.source = record, SourceLocal
+				close(f.done)
+				return f
+			}
+		}
+	}
+	c.flights[redisKey] = f
+	go c.run(context.WithoutCancel(ctx), redisKey, ttl, load, reread, f)
 	return f
-}
-
-// wait returns a fresh record or, if allowed, a stale one as soon as there is
-// one, also when the load then fails.
-func (f *flight) wait(ctx context.Context, allowStale bool) (record []byte, source Source, stale bool, err error) {
-	var staleReady <-chan struct{}
-	if allowStale {
-		staleReady = f.staleReady
-	}
-	select {
-	case <-ctx.Done():
-		return nil, 0, false, ctx.Err()
-	case <-staleReady:
-	case <-f.done:
-	}
-	if isClosed(f.done) && f.err == nil {
-		return f.record, f.source, false, nil
-	}
-	if allowStale && isClosed(f.staleReady) {
-		return f.staleRecord, SourceRedis, true, nil
-	}
-	return nil, 0, false, f.err
-}
-
-func isClosed(ch <-chan struct{}) bool {
-	select {
-	case <-ch:
-		return true
-	default:
-		return false
-	}
 }
 
 // run hands the record to the waiters, and keeps it locally, before it writes
 // it. The flight stays joinable until the write has ended, so a key is not
 // loaded again meanwhile.
-func (c *Cache) run[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error), skipRead bool, f *flight) {
+func (c *Cache) run[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error), reread bool, f *flight) {
 	// finish leaves the map before it wakes the waiters, so that their next
 	// call starts anew.
 	finish := func() {
 		c.forget(redisKey, f)
 		close(f.done)
 	}
-	if !skipRead {
-		record, err := c.rdb.Get(ctx, redisKey).Bytes()
-		var stale bool
-		if err == nil {
-			stale, err = isStale(record)
-		}
-		switch {
-		case errors.Is(err, redis.Nil):
-		case err != nil:
+	// Another process may have refreshed a record that was stale locally.
+	if reread {
+		record, stale, err := c.read(ctx, redisKey)
+		if err != nil {
 			c.report("read", err)
-		case stale:
-			f.staleRecord = record
-			close(f.staleReady)
-		default:
-			c.local.set(redisKey, record)
+		} else if record != nil && !stale {
+			c.keep(redisKey, record, ttl)
 			f.record, f.source = record, SourceRedis
 			finish()
 			return
@@ -102,7 +71,7 @@ func (c *Cache) run[T any](ctx context.Context, redisKey string, ttl time.Durati
 		finish()
 		return
 	}
-	c.local.set(redisKey, record)
+	c.keep(redisKey, record, ttl)
 	f.record, f.source = record, SourceLoader
 	close(f.done)
 	// Zero, for TTL 0, sets no expiry.

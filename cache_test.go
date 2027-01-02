@@ -330,7 +330,7 @@ func TestValueBeforeWrite(t *testing.T) {
 			t.Fatal(got, fake.sets)
 		}
 		// Not served locally, so it joins.
-		if got := mustGet(t, c, "k", unexpected[string], AllowStale(false)); got != "v" || fake.gets != 1 {
+		if got := mustGet(t, c, "k", unexpected[string], AllowStale(false)); got != "v" || fake.gets != 2 {
 			t.Fatal(got, fake.gets)
 		}
 		close(fake.holdSet)
@@ -445,14 +445,15 @@ func TestDisabled(t *testing.T) {
 func TestLocalLifetime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, _, _ := newTestCache(t)
+		// With the default factor a record is stale for three more TTLs.
 		for _, test := range []struct {
 			ttl, local time.Duration
-		}{{0, time.Minute}, {time.Hour, time.Minute}, {time.Second, time.Second}} {
+		}{{0, time.Minute}, {time.Hour, time.Minute}, {time.Second, 4 * time.Second}} {
 			record, err := encode("v", test.ttl)
 			if err != nil {
 				t.Fatal(err)
 			}
-			c.local.set("test:k", record)
+			c.keep("test:k", record, test.ttl)
 			time.Sleep(test.local - time.Millisecond)
 			if c.local.get("test:k") == nil {
 				t.Fatal(test, "gone early")
@@ -471,13 +472,14 @@ func TestLocalSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	one := cost("p:0", record)
+	later := time.Now().Add(time.Hour)
 	l := newLocal(3 * one)
 	for i := range 3 {
-		l.set(fmt.Sprint("p:", i), record)
+		l.set(fmt.Sprint("p:", i), record, later)
 	}
 	l.get("p:1")
 	for i := 3; i < 5; i++ {
-		l.set(fmt.Sprint("p:", i), record)
+		l.set(fmt.Sprint("p:", i), record, later)
 		if l.bytes != 3*one || len(l.items) != 3 {
 			t.Fatal(l.bytes, len(l.items))
 		}
@@ -489,7 +491,7 @@ func TestLocalSize(t *testing.T) {
 	if entries := l.entries("p:"); len(entries) != 3 || entries[0].Bytes != one || len(entries[0].Key) != 1 {
 		t.Fatal(entries)
 	}
-	l.set("p:1", make([]byte, 3*one))
+	l.set("p:1", make([]byte, 3*one), later)
 	if l.get("p:1") != nil || l.bytes != 2*one {
 		t.Fatal("kept an entry above the limit", l.bytes)
 	}

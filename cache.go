@@ -3,6 +3,7 @@ package cache
 import (
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -109,34 +110,88 @@ func (c *Cache) Get[T any](ctx context.Context, key string, ttl time.Duration, l
 		opt(&read)
 	}
 	redisKey := c.redisKey(key)
+	var (
+		record []byte
+		stale  bool
+		err    error
+	)
+	source := SourceLocal
 	if read.allowStale {
-		if record := c.local.get(redisKey); record != nil {
-			if value, err := decode[T](record); err == nil {
-				c.observe(key, SourceLocal, false)
-				return value, nil
+		record = c.local.get(redisKey)
+	}
+	if record != nil {
+		stale, err = isStale(record)
+	} else {
+		source = SourceRedis
+		record, stale, err = c.read(ctx, redisKey)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return zero, ctxErr
+	}
+	if err == nil && record != nil && (!stale || read.allowStale) {
+		var value T
+		if value, err = decode[T](record); err == nil {
+			if stale {
+				// Refresh without waiting.
+				c.join(ctx, redisKey, ttl, load, true, source == SourceLocal)
+			} else if source == SourceRedis {
+				c.keep(redisKey, record, ttl)
 			}
+			c.observe(key, source, stale)
+			return value, nil
+		}
+		if source == SourceLocal {
+			c.local.delete(redisKey)
 		}
 	}
-	record, source, stale, err := c.join(ctx, redisKey, ttl, load, false).wait(ctx, read.allowStale)
+	// A record that does not decode is a miss.
 	if err != nil {
-		return zero, err
-	}
-	value, err := decode[T](record)
-	if err != nil && source == SourceRedis {
-		// A record that does not decode is a miss.
 		c.report("read", err)
-		c.local.delete(redisKey)
-		record, source, stale, err = c.join(ctx, redisKey, ttl, load, true).wait(ctx, false)
-		if err != nil {
-			return zero, err
-		}
-		value, err = decode[T](record)
 	}
+	// AllowStale(false) does not take the record from the local tier.
+	f := c.join(ctx, redisKey, ttl, load, read.allowStale, false)
+	select {
+	case <-ctx.Done():
+		return zero, ctx.Err()
+	case <-f.done:
+	}
+	if f.err != nil {
+		return zero, f.err
+	}
+	value, err := decode[T](f.record)
 	if err != nil {
 		return zero, fmt.Errorf("cache: decode: %w", err)
 	}
-	c.observe(key, source, stale)
+	c.observe(key, f.source, false)
 	return value, nil
+}
+
+// read gets the record of redisKey from Redis. A nil record is a miss.
+func (c *Cache) read(ctx context.Context, redisKey string) (record []byte, stale bool, err error) {
+	record, err = c.rdb.Get(ctx, redisKey).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, false, nil
+	}
+	if err == nil {
+		stale, err = isStale(record)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return record, stale, nil
+}
+
+// keep puts record in the local tier for as long as it may be served, fresh or
+// stale, and at most for localLifetime.
+func (c *Cache) keep(redisKey string, record []byte, ttl time.Duration) {
+	expires := time.Now().Add(localLifetime)
+	if freshUntil := int64(binary.BigEndian.Uint64(record)); freshUntil != 0 {
+		end := time.UnixMilli(freshUntil).Add(ttl * time.Duration(c.options.redisTTLFactor-1))
+		if end.Before(expires) {
+			expires = end
+		}
+	}
+	c.local.set(redisKey, record, expires)
 }
 
 // Delete removes key from Redis and from the local tier of every process.
