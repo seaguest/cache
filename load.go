@@ -166,27 +166,30 @@ func (c *Cache) fail(f *flight, err error) {
 }
 
 // readOrClaim returns a fresh Redis value, or the marker that permits a fill.
+// A missing value costs one round trip, which also claims the marker. A stale or
+// corrupt value costs a second one, after it was offered to waiters.
 func (c *Cache) readOrClaim[T any](redisKey string, f *flight) (*entry, string) {
 	ctx, cancel := context.WithTimeout(c.ctx, redisTimeout)
 	defer cancel()
-	e, err := c.readRedis[T](ctx, redisKey)
-	if err != nil {
+	marker, e, err := c.claim[T](ctx, redisKey, false)
+	switch {
+	case err != nil:
 		c.report("read Redis", err)
 		if !errors.Is(err, errInvalidRecord) {
 			return nil, ""
 		}
-	} else if e != nil {
-		if now := time.Now(); e.usable(now) {
-			if e.fresh(now) {
-				return e, ""
-			}
-			f.offerStale(e, SourceRedis)
+	case e == nil:
+		return nil, marker
+	case e.usable(time.Now()):
+		if e.fresh(time.Now()) {
+			return e, ""
 		}
+		f.offerStale(e, SourceRedis)
 	}
 	if c.ctx.Err() != nil {
 		return nil, ""
 	}
-	marker, e, err := c.claim[T](ctx, redisKey)
+	marker, e, err = c.claim[T](ctx, redisKey, true)
 	if err != nil && !errors.Is(err, errInvalidRecord) {
 		c.report("claim Redis fill", err)
 		return nil, ""

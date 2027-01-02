@@ -16,17 +16,16 @@ const (
 
 // Scripts run by hash; go-redis sends the source when Redis does not have it.
 var (
-	readScript = redis.NewScript(`
-local value = redis.call('GET', KEYS[1])
-return {value, redis.call('PTTL', KEYS[1])}
-`)
-
-	// Claim a shared marker and recheck the value atomically before loading.
-	// Deleting even an absent data key also removes this marker, fencing old fills.
+	// claimScript returns {marker, value, PTTL}. It claims a shared marker if the
+	// value is absent or ARGV[3] asks for it, atomically with reading the value.
+	// Deleting even an absent data key also removes the marker, fencing old fills.
 	claimScript = redis.NewScript(`
-redis.call('SET', KEYS[2], ARGV[1], 'NX', 'EX', ARGV[2])
-local marker = redis.call('GET', KEYS[2])
 local value = redis.call('GET', KEYS[1])
+local marker = false
+if not value or ARGV[3] == '1' then
+    redis.call('SET', KEYS[2], ARGV[1], 'NX', 'EX', ARGV[2])
+    marker = redis.call('GET', KEYS[2])
+end
 return {marker, value, redis.call('PTTL', KEYS[1])}
 `)
 
@@ -54,33 +53,20 @@ func markerKey(key string) string {
 	return "cache.fill." + base64.RawURLEncoding.EncodeToString([]byte(key))
 }
 
-func (c *Cache) readRedis[T any](ctx context.Context, redisKey string) (*entry, error) {
+// claim reads the value of redisKey. It also returns the marker that permits a
+// fill if there is no value or force is set.
+func (c *Cache) claim[T any](ctx context.Context, redisKey string, force bool) (string, *entry, error) {
 	start := time.Now()
-	vals, err := readScript.Run(ctx, c.rdb, []string{redisKey}).Slice()
-	if err != nil {
-		return nil, err
-	}
-	if vals[0] == nil {
-		return nil, nil
-	}
-	return decodeEntry[T]([]byte(vals[0].(string)), vals[1].(int64), start)
-}
-
-func (c *Cache) claim[T any](ctx context.Context, redisKey string) (string, *entry, error) {
-	start := time.Now()
-	vals, err := claimScript.Run(ctx, c.rdb, []string{redisKey, markerKey(redisKey)}, rand.Text(), int(markerTTL/time.Second)).Slice()
+	vals, err := claimScript.Run(ctx, c.rdb, []string{redisKey, markerKey(redisKey)}, rand.Text(), int(markerTTL/time.Second), force).Slice()
 	if err != nil {
 		return "", nil, err
 	}
-	marker := vals[0].(string)
+	marker, _ := vals[0].(string)
 	if vals[1] == nil {
 		return marker, nil, nil
 	}
 	e, err := decodeEntry[T]([]byte(vals[1].(string)), vals[2].(int64), start)
-	if err != nil {
-		return marker, nil, err
-	}
-	return marker, e, nil
+	return marker, e, err
 }
 
 func (c *Cache) storeRedis(redisKey, marker string, body []byte, freshUntil, deadline time.Time) (bool, error) {

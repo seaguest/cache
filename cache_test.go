@@ -117,20 +117,21 @@ func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, 
 		return int64(1), nil
 	case "EVALSHA":
 		switch args[0].(string) {
-		case readScript.Hash():
-			s.reads++
-			v, ttl := get(args[2].(string))
-			return []any{v, ttl}, nil
 		case claimScript.Hash():
 			key, mk := args[2].(string), args[3].(string)
-			id := args[4].(string)
-			v, _ := get(mk)
-			if v == nil {
-				s.data[mk] = fakeValue{data: []byte(id), expires: time.Now().Add(time.Hour)}
+			id, force := args[4].(string), args[6].(bool)
+			if !force {
+				s.reads++
 			}
-			m, _ := get(mk)
 			data, ttl := get(key)
-			return []any{m, data, ttl}, nil
+			var marker any
+			if data == nil || force {
+				if v, _ := get(mk); v == nil {
+					s.data[mk] = fakeValue{data: []byte(id), expires: time.Now().Add(time.Hour)}
+				}
+				marker, _ = get(mk)
+			}
+			return []any{marker, data, ttl}, nil
 		case fillScript.Hash():
 			if s.failSet {
 				return nil, errors.New("write unavailable")
@@ -1452,6 +1453,61 @@ func TestLoaderErrorReportedOnlyWithStaleValue(t *testing.T) {
 	}
 	if err := <-reports; !errors.Is(err, down) {
 		t.Fatal(err)
+	}
+}
+
+// A script is one Redis round trip.
+func TestRedisRoundTrips(t *testing.T) {
+	c, s := newTestCache(t)
+	defer c.Close()
+	key := c.redisKey("k")
+	// get reads "k" past the local tier and returns the commands it cost,
+	// including the fill. A stale read returns before its refresh, whose loader
+	// is held until then so that the stale value is the one returned.
+	get := func(want string) int {
+		t.Helper()
+		c.local.clear()
+		s.mu.Lock()
+		before := s.calls
+		s.mu.Unlock()
+		release := make(chan struct{})
+		if want != "old" {
+			close(release)
+		}
+		got, err := c.Get(context.Background(), "k", time.Minute, func(context.Context) (string, error) {
+			<-release
+			return "loaded", nil
+		})
+		if err != nil || got != want {
+			t.Fatalf("got=%q want=%q err=%v", got, want, err)
+		}
+		if want == "old" {
+			close(release)
+		}
+		waitFill(c, "k")
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.calls - before
+	}
+	put := func(record string) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.data[key] = fakeValue{data: []byte(record), expires: time.Now().Add(time.Minute)}
+	}
+	if n := get("loaded"); n != 2 {
+		t.Errorf("miss: round trips=%d, want claim and fill", n)
+	}
+	if n := get("loaded"); n != 1 {
+		t.Errorf("fresh hit: round trips=%d, want one", n)
+	}
+	// The stale value is returned while the refresh is still running.
+	put(`{"value":"old","fresh_until":1}`)
+	if n := get("old"); n != 3 {
+		t.Errorf("stale refresh: round trips=%d, want read, claim and fill", n)
+	}
+	put(`corrupt`)
+	if n := get("loaded"); n != 3 {
+		t.Errorf("corrupt record: round trips=%d, want read, claim and fill", n)
 	}
 }
 
