@@ -137,7 +137,7 @@ func (c *Cache) Get[T any](ctx context.Context, key string, ttl time.Duration, l
 		if value, err = decode[T](record); err == nil {
 			if stale {
 				// Refresh without waiting.
-				c.join(ctx, redisKey, ttl, load, true)
+				c.join(ctx, redisKey, ttl, load)
 			} else if source == SourceRedis {
 				c.keep(redisKey, record, ttl)
 			}
@@ -152,8 +152,7 @@ func (c *Cache) Get[T any](ctx context.Context, key string, ttl time.Duration, l
 	if err != nil {
 		c.report("read", err)
 	}
-	// AllowStale(false) does not take the record from the local tier.
-	f := c.join(ctx, redisKey, ttl, load, read.allowStale)
+	f := c.join(ctx, redisKey, ttl, load)
 	select {
 	case <-ctx.Done():
 		return zero, ctx.Err()
@@ -166,7 +165,7 @@ func (c *Cache) Get[T any](ctx context.Context, key string, ttl time.Duration, l
 	if err != nil {
 		return zero, fmt.Errorf("cache: decode: %w", err)
 	}
-	c.observe(key, f.source, false)
+	c.observe(key, SourceLoader, false)
 	return value, nil
 }
 

@@ -291,18 +291,6 @@ func TestStaleLocalRecord(t *testing.T) {
 	})
 }
 
-// A caller that finds no flight takes a fresh local record, which a flight that
-// ended after the caller's read left there.
-func TestJoinAfterFlightEnded(t *testing.T) {
-	c, _, _ := newTestCache(t)
-	mustStore(t, c, "k", value("v"))
-	f := c.join(context.Background(), "test:k", time.Minute, unexpected[string], true)
-	<-f.done
-	if f.source != SourceLocal || len(c.flights) != 0 {
-		t.Fatal(f.source, len(c.flights))
-	}
-}
-
 func TestOneLoadPerKeyDetachedFromCallers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, fake, log := newTestCache(t, LoadTimeout(time.Minute))

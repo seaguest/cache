@@ -1,6 +1,6 @@
 # Design
 
-The library is a typed read-through over one Redis key per value, with a small local tier and one Pub/Sub channel per namespace to invalidate it. From go-redis's client-side caching it would need only a bounded map and a message on deletion, and both are small.
+The library is a typed read-through over one Redis key per value, with a small local tier and one Pub/Sub channel per namespace to invalidate it.
 
 ## Record
 
@@ -20,9 +20,9 @@ The one minute bounds every missed invalidation, such as a silently lost connect
 
 `Get` takes the record from the local tier, which `AllowStale(false)` skips, or else reads it from Redis in the caller. A fresh record is returned, and so is a stale one where allowed, after starting a flight that nothing waits for. Anything else, including a record that does not decode, joins the flight of the key and waits.
 
-A flight is one load. The loaded record is kept locally and handed to the callers before it is written with `SET`. The flight lasts until the `SET` has ended, so no later caller loads again in between; `singleflight` cannot return a value before its function ends. A flight does not read Redis before it loads, so when a key turns stale each process that reads it loads it once, as in v1.2.2.
+A flight is one load. The loaded record is kept locally and handed to the callers before it is written with `SET`. The flight lasts until the `SET` has ended, so no later caller loads again in between. A flight does not read Redis before it loads, so when a key turns stale each process that reads it loads it once, as in v1.2.2.
 
-A caller may read just before a flight ends and then find none to join. The flight stores locally before it leaves the map, so a caller that finds no flight looks in the local tier once more, under the same lock. `AllowStale(false)` callers do not, and can load a second time in that window.
+A caller that read just before a flight ended finds none to join and may load once more.
 
 Round trips the caller waits for: a local hit, fresh or stale, 0; a Redis hit 1; a miss the `GET` and the loader. `Delete` takes 1.
 

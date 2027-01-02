@@ -144,7 +144,9 @@ func TestIntegrationResubscribeClearsLocal(t *testing.T) {
 	eventually(t, func() bool { return len(c.LocalStats()) == 0 })
 }
 
-func TestIntegrationConcurrentReadersLoadOnce(t *testing.T) {
+// Loads of one key never overlap. There may be more than one: a caller that
+// read just before a flight ended loads again.
+func TestIntegrationConcurrentReadersNeverLoadAtOnce(t *testing.T) {
 	c := integrationCache(t)
 	for round := range 50 {
 		key := fmt.Sprint("k", round)
@@ -153,10 +155,14 @@ func TestIntegrationConcurrentReadersLoadOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		var loads atomic.Int32
+		var loads, running atomic.Int32
 		load := func(context.Context) (string, error) {
 			loads.Add(1)
+			if running.Add(1) != 1 {
+				t.Errorf("round %d: concurrent loads", round)
+			}
 			time.Sleep(2 * time.Millisecond)
+			running.Add(-1)
 			return "new", nil
 		}
 		var readers sync.WaitGroup
@@ -172,8 +178,8 @@ func TestIntegrationConcurrentReadersLoadOnce(t *testing.T) {
 		}
 		readers.Wait()
 		settle(c)
-		if got := loads.Load(); got != 1 {
-			t.Fatalf("round %d: %d loads", round, got)
+		if loads.Load() == 0 {
+			t.Fatalf("round %d: no load", round)
 		}
 	}
 }

@@ -49,7 +49,7 @@ Include tenant, resource and schema version in each key. A key must identify one
 
 `AllowStale(false)` also skips the local tier.
 
-Concurrent callers of a key in one `Cache` share one load on a miss or a stale value. When a key turns stale, each process that reads it loads it once. Its context keeps the values of the caller that started it but not its cancellation, and the loader's context ends after `LoadTimeout` (10 seconds by default). A canceled caller returns its `ctx.Err()` while the load continues. Callers get the value as soon as the loader returns; the write to Redis follows. Loader errors and panics are returned to the waiting callers, reported once to `OnError` and not cached.
+Concurrent callers of a key in one `Cache` share one load on a miss or a stale value. The loader's context keeps the values of the caller that started the load but not its cancellation, and ends after `LoadTimeout` (10 seconds by default). A canceled caller returns its `ctx.Err()` while the load continues. Callers get the value as soon as the loader returns; the write to Redis follows. Loader errors and panics are returned to the waiting callers, reported once to `OnError` and not cached. When a key turns stale, each process that reads it loads it once.
 
 ## Values and expiration
 
