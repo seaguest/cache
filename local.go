@@ -7,11 +7,24 @@ import (
 	"time"
 )
 
-const localBudget = 64 << 20
+// entryOverhead is the measured approximate fixed cost of an entry in bytes.
+const entryOverhead = 200
+
+// LocalEntry describes one usable local entry.
+type LocalEntry struct {
+	Key   string
+	Bytes int64 // estimated cost against localMaxBytes
+}
+
+// LocalStats is a snapshot of the local tier.
+type LocalStats struct {
+	Entries []LocalEntry
+	Evicted uint64 // entries still fresh when the size limit removed them
+}
 
 type entry struct {
-	value                  any
-	size                   int
+	value                  any // *T
+	size                   int // encoded record length
 	freshUntil, serveUntil time.Time
 }
 
@@ -21,17 +34,20 @@ func (e *entry) usable(now time.Time) bool { return e.serveUntil.IsZero() || now
 type localItem struct {
 	key   string
 	value *entry
-	cost  int
+	cost  int64
 }
 
+// local is an LRU bounded by the estimated cost of its entries.
 type local struct {
-	mu      sync.Mutex
-	entries map[string]*list.Element
-	order   list.List
-	used    int
+	mu        sync.Mutex
+	entries   map[string]*list.Element
+	order     list.List
+	used, max int64
+	evicted   uint64
 }
 
-func newLocal() *local { return &local{entries: make(map[string]*list.Element)} }
+func newLocal(max int64) *local { return &local{max: max, entries: make(map[string]*list.Element)} }
+
 func (l *local) get(key string) *entry {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -43,23 +59,25 @@ func (l *local) get(key string) *entry {
 	return el.Value.(*localItem).value
 }
 
-func (l *local) set(key string, e *entry) bool {
-	cost := len(key) + e.size
+func (l *local) set(key string, e *entry) {
+	cost := int64(len(key) + e.size + entryOverhead)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if old := l.entries[key]; old != nil {
 		l.remove(old)
 	}
-	if cost > localBudget {
-		return false
+	if cost > l.max {
+		return
 	}
-	el := l.order.PushFront(&localItem{key: key, value: e, cost: cost})
-	l.entries[key] = el
+	l.entries[key] = l.order.PushFront(&localItem{key: key, value: e, cost: cost})
 	l.used += cost
-	for l.used > localBudget {
-		l.remove(l.order.Back())
+	for l.used > l.max {
+		oldest := l.order.Back()
+		if oldest.Value.(*localItem).value.fresh(time.Now()) {
+			l.evicted++
+		}
+		l.remove(oldest)
 	}
-	return true
 }
 
 func (l *local) remove(el *list.Element) {
@@ -85,28 +103,14 @@ func (l *local) clear() {
 	l.used = 0
 }
 
-type localStat struct{ count, bytes int }
-
-func (l *local) clean(now time.Time, prefix, separator string, collect bool) map[string]localStat {
+func (l *local) stats(prefix string) LocalStats {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	var result map[string]localStat
-	if collect {
-		result = make(map[string]localStat)
-	}
-	for el := l.order.Back(); el != nil; {
-		previous := el.Prev()
-		item := el.Value.(*localItem)
-		if !item.value.usable(now) {
-			l.remove(el)
-		} else if collect {
-			kind, _, _ := strings.Cut(strings.TrimPrefix(item.key, prefix), separator)
-			stat := result[kind]
-			stat.count++
-			stat.bytes += item.value.size
-			result[kind] = stat
+	now, result := time.Now(), LocalStats{Evicted: l.evicted}
+	for el := l.order.Front(); el != nil; el = el.Next() {
+		if item := el.Value.(*localItem); item.value.usable(now) {
+			result.Entries = append(result.Entries, LocalEntry{Key: strings.TrimPrefix(item.key, prefix), Bytes: item.cost})
 		}
-		el = previous
 	}
 	return result
 }

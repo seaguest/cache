@@ -7,8 +7,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-func (c *client) watchInvalidations() {
-	defer close(c.watchDone)
+func (c *Cache) watchInvalidations() {
 	for {
 		select {
 		case <-c.workCtx.Done():
@@ -51,7 +50,7 @@ func (c *client) watchInvalidations() {
 	}
 }
 
-func (c *client) receiveInvalidations(ps *redis.PubSub) error {
+func (c *Cache) receiveInvalidations(ps *redis.PubSub) error {
 	for {
 		msg, err := ps.ReceiveTimeout(context.Background(), 25*time.Second)
 		if err != nil {
@@ -61,8 +60,8 @@ func (c *client) receiveInvalidations(ps *redis.PubSub) error {
 		case *redis.Subscription:
 			if v.Kind == "subscribe" {
 				c.mu.Lock()
-				c.mem.clear()
-				c.loads = make(map[string]*load)
+				c.local.clear()
+				clear(c.calls)
 				c.mu.Unlock()
 			}
 		case *redis.Message:

@@ -17,37 +17,29 @@ type benchSample struct {
 	Nested map[string][]string
 }
 
-// BenchmarkL1 measures cached GetObject calls.
+// BenchmarkL1 measures cached Get calls.
 func BenchmarkL1(b *testing.B) {
 	for _, size := range []int{1024, 10240} {
-		for _, kind := range []string{"json", "proto"} {
-			b.Run(fmt.Sprintf("%s/%d", kind, size), func(b *testing.B) {
-				var value any
-				if kind == "proto" {
-					value, _ = structpb.NewStruct(map[string]any{"value": strings.Repeat("a", size)})
-				} else {
-					value = &benchSample{Name: "sample", Nested: map[string][]string{"value": {strings.Repeat("a", size)}}}
-				}
-				c, _ := newTestClient(b)
-				defer c.Close()
-				key := c.namespacedKey("item")
-				c.mem.set(key, &entry{value: value, size: size, freshUntil: time.Now().Add(time.Hour), serveUntil: time.Now().Add(time.Hour)})
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					var err error
-					if kind == "proto" {
-						var dst structpb.Struct
-						err = c.GetObject(context.Background(), "item", &dst, time.Hour, func() (any, error) { panic("unexpected load") })
-					} else {
-						var dst benchSample
-						err = c.GetObject(context.Background(), "item", &dst, time.Hour, func() (any, error) { panic("unexpected load") })
-					}
-					if err != nil {
-						b.Fatal(err)
-					}
-				}
-			})
+		b.Run(fmt.Sprintf("json/%d", size), func(b *testing.B) {
+			benchmarkL1(b, benchSample{Name: "sample", Nested: map[string][]string{"value": {strings.Repeat("a", size)}}}, size)
+		})
+		b.Run(fmt.Sprintf("proto/%d", size), func(b *testing.B) {
+			message, _ := structpb.NewStruct(map[string]any{"value": strings.Repeat("a", size)})
+			benchmarkL1(b, message, size)
+		})
+	}
+}
+
+func benchmarkL1[T any](b *testing.B, value T, size int) {
+	c, _ := newTestClient(b)
+	defer c.Close()
+	c.local.set(c.redisKey("item"), &entry{value: &value, size: size, freshUntil: time.Now().Add(time.Hour), serveUntil: time.Now().Add(time.Hour)})
+	loader := func(context.Context) (T, error) { panic("unexpected load") }
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := c.Get(context.Background(), "item", time.Hour, loader); err != nil {
+			b.Fatal(err)
 		}
 	}
 }
@@ -58,13 +50,12 @@ func BenchmarkFault(b *testing.B) {
 	defer c.Close()
 	s.fail = true
 	var loads atomic.Int64
-	loader := func() (any, error) { loads.Add(1); return "value", nil }
+	loader := func(context.Context) (string, error) { loads.Add(1); return "value", nil }
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		key := fmt.Sprintf("fault:%d", i)
-		var value string
-		if err := c.GetObject(context.Background(), key, &value, time.Minute, loader); err != nil {
+		if _, err := c.Get(context.Background(), key, time.Minute, loader); err != nil {
 			b.Fatal(err)
 		}
 		waitFill(c, key)
@@ -87,17 +78,17 @@ func BenchmarkColdBatch(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		key := "cold"
-		c.invalidate(c.namespacedKey(key))
+		c.invalidate(c.redisKey(key))
 		s.mu.Lock()
-		delete(s.data, c.namespacedKey(key))
-		delete(s.data, markerKey(c.namespacedKey(key)))
+		delete(s.data, c.redisKey(key))
+		delete(s.data, markerKey(c.redisKey(key)))
 		s.mu.Unlock()
 		started, release := make(chan struct{}), make(chan struct{})
-		loader := func() (any, error) { loads.Add(1); close(started); <-release; return "value", nil }
+		loader := func(context.Context) (string, error) { loads.Add(1); close(started); <-release; return "value", nil }
 		failures := make(chan error, 8)
 		workers.Go(func() {
-			var dst string
-			failures <- c.GetObject(context.Background(), key, &dst, time.Minute, loader)
+			_, err := c.Get(context.Background(), key, time.Minute, loader)
+			failures <- err
 		})
 		<-started
 		waiters := make([]*signalingContext, 7)
@@ -106,8 +97,8 @@ func BenchmarkColdBatch(b *testing.B) {
 			workers.Add(1)
 			go func(ctx *signalingContext) {
 				defer workers.Done()
-				var dst string
-				failures <- c.GetObject(ctx, key, &dst, time.Minute, loader)
+				_, err := c.Get(ctx, key, time.Minute, loader)
+				failures <- err
 			}(waiters[j])
 		}
 		for _, waiter := range waiters {
@@ -143,13 +134,12 @@ func BenchmarkTimeout(b *testing.B) {
 	defer c.Close()
 	c.rdb = fakeClient(b, timeoutConn{fakeConn{s}}.DoContext)
 	var loads atomic.Int64
-	loader := func() (any, error) { loads.Add(1); return "value", nil }
+	loader := func(context.Context) (string, error) { loads.Add(1); return "value", nil }
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		key := fmt.Sprintf("timeout:%d", i)
-		var dst string
-		if err := c.GetObject(context.Background(), key, &dst, time.Minute, loader); err != nil {
+		if _, err := c.Get(context.Background(), key, time.Minute, loader); err != nil {
 			b.Fatal(err)
 		}
 		waitFill(c, key)
@@ -158,22 +148,21 @@ func BenchmarkTimeout(b *testing.B) {
 	b.ReportMetric(float64(loads.Load())/float64(b.N), "source/op")
 }
 
-// BenchmarkL1Parallel measures strict concurrent local reads with metrics enabled.
+// BenchmarkL1Parallel measures strict concurrent local reads with OnRead set.
 func BenchmarkL1Parallel(b *testing.B) {
 	c, _ := newTestClient(b)
 	defer c.Close()
-	c.metric.onMetric = func(string, string, string, int, time.Duration) {}
-	value := &benchSample{Name: "sample", Nested: map[string][]string{"value": {strings.Repeat("a", 1024)}}}
+	c.options.onRead = func(string, Source, bool) {}
+	sample := benchSample{Name: "sample", Nested: map[string][]string{"value": {strings.Repeat("a", 1024)}}}
 	until := time.Now().Add(time.Hour)
-	c.mem.set(c.namespacedKey("item"), &entry{value: value, size: 1024, freshUntil: until, serveUntil: until})
-	loader := func() (any, error) { panic("unexpected load") }
+	c.local.set(c.redisKey("item"), &entry{value: &sample, size: 1024, freshUntil: until, serveUntil: until})
+	loader := func(context.Context) (benchSample, error) { panic("unexpected load") }
 	strict := AllowStale(false)
 	b.ReportAllocs()
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			var dst benchSample
-			if err := c.GetObject(context.Background(), "item", &dst, time.Hour, loader, strict); err != nil {
+			if _, err := c.Get(context.Background(), "item", time.Hour, loader, strict); err != nil {
 				b.Error(err)
 				return
 			}
