@@ -125,7 +125,7 @@ func newTestCache(t testing.TB, opts ...Option) (*Cache, *fakeRedis, *errorLog) 
 
 // newPeer returns another cache on the same data.
 func newPeer(t testing.TB, fake *fakeRedis, opts ...Option) *Cache {
-	rdb := redis.NewClient(&redis.Options{Addr: "unused"})
+	rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
 	t.Cleanup(func() { _ = rdb.Close() })
 	rdb.AddHook(fake)
 	return newCache(rdb, 1<<20, append([]Option{Namespace("test")}, opts...)...)
@@ -328,6 +328,10 @@ func TestValueBeforeWrite(t *testing.T) {
 		}
 		if got := mustGet(t, c, "k", unexpected[string]); got != "v" || fake.sets != 0 {
 			t.Fatal(got, fake.sets)
+		}
+		// Not served locally, so it joins.
+		if got := mustGet(t, c, "k", unexpected[string], AllowStale(false)); got != "v" || fake.gets != 1 {
+			t.Fatal(got, fake.gets)
 		}
 		close(fake.holdSet)
 		synctest.Wait()

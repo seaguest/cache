@@ -11,8 +11,9 @@ import (
 // again. It bounds every missed invalidation.
 const localLifetime = time.Minute
 
-// itemOverhead is the measured approximate fixed cost of a local entry in bytes.
-const itemOverhead = 200
+// itemOverhead is the heap cost of a local entry beyond its key and record,
+// measured between 1,000 and 300,000 entries: 76 to 118 bytes.
+const itemOverhead = 112
 
 // LocalEntry describes one local entry.
 type LocalEntry struct {
