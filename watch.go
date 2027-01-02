@@ -7,6 +7,9 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+// watchInvalidations runs until Close. It does not use PubSub's channel, which
+// reads without a deadline and only writes pings: a connection that dies
+// silently would not be replaced until TCP gave up, and Deletes would be missed.
 func (c *Cache) watchInvalidations() {
 	for {
 		if c.ctx.Err() != nil {
