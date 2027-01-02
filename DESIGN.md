@@ -8,7 +8,7 @@ The library is a typed read-through over one Redis key per value, with a small l
 
 ## Local tier
 
-A map of records under one read-write lock; reads take the read lock only. Only fresh records are kept, until they turn stale and at most for one minute. An entry costs its key, its record and a measured fixed overhead. Over the limit, eviction walks the map in its iteration order, passes over each entry read since the last walk once, and drops the others until the new one fits.
+A map of records under one read-write lock; reads take the read lock only. A record stays until the end of its stale window, fresh-until plus `RedisTTLFactor - 1` TTLs, and at most for one minute, so that an expired value is served from memory while it is refreshed. An entry costs its key, its record and a measured fixed overhead. Over the limit, eviction walks the map in its iteration order, passes over each entry read since the last walk once, and drops the others until the new one fits.
 
 ## Invalidation
 
@@ -18,11 +18,13 @@ The one minute bounds every missed invalidation, such as a silently lost connect
 
 ## Read and load
 
-After a local miss, the callers of a key share a flight: it reads Redis once and, unless the record is fresh, calls the loader once. A stale record goes at once to the callers that allow it while the load goes on. The loaded record is kept locally and handed to the callers before it is written with `SET`. The flight lasts until the `SET` has ended, so no later caller loads again in between; `singleflight` cannot return a value before its function ends.
+`Get` takes the record from the local tier, which `AllowStale(false)` skips, or else reads it from Redis in the caller. A fresh record is returned, and so is a stale one where allowed, after starting a flight that nothing waits for. Anything else, including a record that does not decode, joins the flight of the key and waits.
 
-The read is part of the flight so that a caller cannot miss in Redis, find no flight because one has just ended, and load a second time.
+A flight is one load. The loaded record is kept locally and handed to the callers before it is written with `SET`. The flight lasts until the `SET` has ended, so no later caller loads again in between; `singleflight` cannot return a value before its function ends. A flight started for a record that was stale locally reads Redis first, so that processes do not all load a key that one of them has already refreshed.
 
-Round trips: a local hit 0, a Redis hit 1, a miss or stale refresh 2 (the caller waits for the `GET` and the loader), `Delete` 1.
+A caller may read just before a flight ends and then find none to join. The flight stores locally before it leaves the map, so a caller that finds no flight looks in the local tier once more, under the same lock. `AllowStale(false)` callers do not, and can load a second time in that window.
+
+Round trips the caller waits for: a local hit, fresh or stale, 0; a Redis hit 1; a miss the `GET` and the loader. `Delete` takes 1.
 
 ## Accepted races
 

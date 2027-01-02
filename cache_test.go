@@ -267,6 +267,44 @@ func TestStaleRefresh(t *testing.T) {
 	})
 }
 
+// A record that is stale locally is served without a round trip, and is not
+// loaded again if another process has already refreshed it.
+func TestStaleLocalRecord(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, fake, _ := newTestCache(t)
+		get := func(c *Cache, want string, load func(context.Context) (string, error)) {
+			t.Helper()
+			got, err := c.Get(context.Background(), "k", time.Second, load)
+			if err != nil || got != want {
+				t.Fatal(got, err)
+			}
+			synctest.Wait()
+		}
+		other := newPeer(t, fake)
+		get(c, "old", value("old"))
+		time.Sleep(2 * time.Second)
+		get(other, "old", value("new")) // refreshes Redis
+		gets := fake.gets
+		get(c, "old", unexpected[string])
+		if fake.gets != gets+1 { // the read of the flight, none of the caller
+			t.Fatal(fake.gets - gets)
+		}
+		get(c, "new", unexpected[string])
+	})
+}
+
+// A caller that finds no flight takes a fresh local record, which a flight that
+// ended after the caller's read left there.
+func TestJoinAfterFlightEnded(t *testing.T) {
+	c, _, _ := newTestCache(t)
+	mustStore(t, c, "k", value("v"))
+	f := c.join(context.Background(), "test:k", time.Minute, unexpected[string], true, false)
+	<-f.done
+	if f.source != SourceLocal || len(c.flights) != 0 {
+		t.Fatal(f.source, len(c.flights))
+	}
+}
+
 func TestOneLoadPerKeyDetachedFromCallers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, fake, log := newTestCache(t, LoadTimeout(time.Minute))

@@ -1,6 +1,6 @@
 # cache
 
-A typed Go read-through cache in Redis with stale-while-refresh. Each `Get` supplies its loader, and the loader's result type is the type returned. Fresh values are also kept in process memory, and `Delete` drops them in every process through Redis Pub/Sub. Go 1.27 or newer is required.
+A typed Go read-through cache in Redis with stale-while-refresh. Each `Get` supplies its loader, and the loader's result type is the type returned. Values are also kept in process memory, and `Delete` drops them in every process through Redis Pub/Sub. Go 1.27 or newer is required.
 
 ## Client
 
@@ -23,7 +23,7 @@ defer c.Close()
 
 The library sets no Redis timeouts of its own. Choose them here; the go-redis defaults are seconds and include retries.
 
-The second argument of `New` bounds the local tier by the size of its keys and encoded values plus a fixed cost per entry; an entry above the bound is not stored, and 0 keeps nothing. When the tier is full, entries not read recently go first. A local value is served until it turns stale and at most for one minute. `LocalStats` lists the entries. `Close` ends the subscription to invalidations; close the cache before the client.
+The second argument of `New` bounds the local tier by the size of its keys and encoded values plus a fixed cost per entry; an entry above the bound is not stored, and 0 keeps nothing. When the tier is full, entries not read recently go first. A value is kept locally while it may be served, fresh or stale, and at most for one minute; a stale one is returned from memory while it is refreshed. `LocalStats` lists the entries. `Close` ends the subscription to invalidations; close the cache before the client.
 
 ## Use
 
@@ -49,7 +49,7 @@ Include tenant, resource and schema version in each key. A key must identify one
 
 `AllowStale(false)` also skips the local tier.
 
-Concurrent callers of a key in one `Cache` share one Redis read and, on a miss or a stale value, one load. Its context keeps the values of the caller that started it but not its cancellation, and the loader's context ends after `LoadTimeout` (10 seconds by default). A canceled caller returns its `ctx.Err()` while the load continues. Callers get the value as soon as the loader returns; the write to Redis follows. Loader errors and panics are returned to the waiting callers, reported once to `OnError` and not cached.
+Concurrent callers of a key in one `Cache` share one load on a miss or a stale value. Its context keeps the values of the caller that started it but not its cancellation, and the loader's context ends after `LoadTimeout` (10 seconds by default). A canceled caller returns its `ctx.Err()` while the load continues. Callers get the value as soon as the loader returns; the write to Redis follows. Loader errors and panics are returned to the waiting callers, reported once to `OnError` and not cached.
 
 ## Values and expiration
 
