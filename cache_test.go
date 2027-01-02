@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"strings"
 	"sync"
@@ -70,14 +71,14 @@ func (f *fakeRedis) ProcessHook(redis.ProcessHook) redis.ProcessHook {
 	}
 }
 
-// record returns a stored record of value that is already stale.
+// staleRecord returns a stored record of value that is already stale.
 func staleRecord(t *testing.T, value string) string {
 	t.Helper()
 	record, err := encode(value, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	record[headerSize-1], record[headerSize-2], record[headerSize-3] = 0, 0, 0
+	binary.BigEndian.PutUint64(record, 1)
 	return string(record)
 }
 

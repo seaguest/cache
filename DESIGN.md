@@ -1,29 +1,21 @@
 # Design
 
-## Local storage and shared work
+The library is a typed read-through over one Redis key per value. The local tier and its invalidation belong to go-redis client-side caching: Redis tracks the keys each connection read and pushes an invalidation when one changes. The library therefore has no local store, no subscription and no long-lived goroutine.
 
-Each `Cache` maintains a bounded LRU of private snapshots, per-key in-flight loads and a Redis invalidation subscription. An ordinary source value is decoded from the JSON written to Redis before storage, so both tiers hold the same content, and a value that cannot be decoded is stored in neither. A Protobuf message is cloned. Each caller receives an independent copy without JSON work. Local entries and loads in flight carry their Go type: an entry of another type is not a hit, and a load of another type is replaced rather than joined. The local byte budget counts keys, encoded record sizes and a fixed cost per entry. It is an estimate of heap use, not a measurement. Oversized entries bypass local storage. Expired entries leave through the LRU.
+## Record
 
-Each load runs on its own goroutine with a context that keeps the starting caller's values but not its cancellation, bounded by `LoadTimeout` and canceled by `Close`. Each waiter can cancel independently. The stale value of a load is the usable local entry it started with, or else a stale Redis record. A default-policy waiter can receive it while strict waiters continue waiting for fresh data. A ready fresh result takes precedence and a usable stale result may mask a loader error, which then goes to `OnError`. Shared work stays registered until its write finishes. A panic on the load goroutine becomes the load's error. Closing detaches work and signals waiters, but cannot stop a callback that ignores its context.
+8 bytes of big-endian fresh-until time in Unix milliseconds (0 = never stale), then the value: JSON, or Protobuf for a pointer message. A nil message is the single byte 0, which no message encodes to. Every read decodes its own value, so nothing decoded is shared. The time is the writer's clock, so hosts must be sufficiently synchronized.
 
-## Cache-aside and the accepted race
+## Read and load
 
-A read is one `GET`. A load writes with one `SET` that expires after the retention, or never for TTL 0. `Delete` sends `DEL` and `PUBLISH` in one pipeline and then removes its own local entry, also when Redis fails.
+`Get` reads with `GET`, which go-redis may answer from process memory; `AllowStale(false)` bypasses that. A miss or stale value joins one `singleflight` load per key, which shares the encoded record.
 
-Nothing ties a write to the deletes before it:
+The load first reads Redis again, past the client-side cache. A local reply can outlive the `SET` of the previous load until its invalidation is applied, and without this read a second load starts. If Redis now holds a fresh record, the load returns it. Otherwise it calls the loader and writes with one `SET`. This read is skipped after a Redis or decode error.
 
-1. Client A misses and reads an old value from the source. Its write is delayed.
-2. Client B commits a source update and deletes the key.
-3. Client A writes the old value.
+Round trips: a local hit 0, a Redis hit 1, a miss or stale refresh 3 (2 after a read error), `Delete` 1.
 
-This is accepted. The old value stays fresh for up to the TTL. After that the default read policy can still return it once more while a refresh runs, until the retention ends. With TTL 0 it stays until the next `Delete` or overwrite, and local storage keeps rereading it.
+## Accepted races
 
-Loads of the same `Cache` are not treated differently: `Delete` removes the local entry and leaves the running load, which later writes Redis and local storage, and a `Get` after `Delete` can join it. Use a new key version, not this cache, where an old value must never return.
+`Delete` is one `DEL`. Nothing ties a write to the deletes before it: a load that read the source before an update can write the old value after the delete. It stays until its expiry, or with TTL 0 until the next `Delete`. Use a new key version where an old value must never return.
 
-## Deadlines and failures
-
-A record carries the time it stops being fresh, on the writer's clock. The reader derives the end of the stale window from it and from its own TTL, so application hosts must be sufficiently synchronized. A TTL 0 record is rechecked locally after at most one minute.
-
-A fresh local hit takes zero Redis round trips. A fresh Redis hit takes one. A miss, a stale refresh and a corrupt record take two, the read and the write. `Delete` takes one. The loader is a separate source operation. Errors and subscription traffic can add different work.
-
-Redis failures are reported and do not stop the load, and the loaded value is still stored locally. Pub/Sub messages are hints rather than durable history. While disconnected, local storage remains available within its deadline. A received message removes the local entry, and each subscription confirmation clears local storage. Heartbeats keep idle subscriptions alive and receive failures trigger reconnection. The receiving goroutine owns connection closure.
+Invalidation is asynchronous, also for the process that deletes.
