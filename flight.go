@@ -20,8 +20,8 @@ type flight struct {
 //
 // A caller may have read just before an earlier flight ended. With recheck, a
 // fresh record that such a flight left locally is returned instead of loading
-// again. With reread, the flight reads Redis before it loads.
-func (c *Cache) join[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error), recheck, reread bool) *flight {
+// again.
+func (c *Cache) join[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error), recheck bool) *flight {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if f := c.flights[redisKey]; f != nil {
@@ -38,37 +38,22 @@ func (c *Cache) join[T any](ctx context.Context, redisKey string, ttl time.Durat
 		}
 	}
 	c.flights[redisKey] = f
-	go c.run(context.WithoutCancel(ctx), redisKey, ttl, load, reread, f)
+	go c.run(context.WithoutCancel(ctx), redisKey, ttl, load, f)
 	return f
 }
 
 // run hands the record to the waiters, and keeps it locally, before it writes
 // it. The flight stays joinable until the write has ended, so a key is not
 // loaded again meanwhile.
-func (c *Cache) run[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error), reread bool, f *flight) {
-	// finish leaves the map before it wakes the waiters, so that their next
-	// call starts anew.
-	finish := func() {
-		c.forget(redisKey, f)
-		close(f.done)
-	}
-	// Another process may have refreshed a record that was stale locally.
-	if reread {
-		record, stale, err := c.read(ctx, redisKey)
-		if err != nil {
-			c.report("read", err)
-		} else if record != nil && !stale {
-			c.keep(redisKey, record, ttl)
-			f.record, f.source = record, SourceRedis
-			finish()
-			return
-		}
-	}
+func (c *Cache) run[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error), f *flight) {
 	record, err := c.load(ctx, ttl, load)
 	if err != nil {
 		c.report("load", err)
 		f.err = err
-		finish()
+		// Leave the map before waking the waiters, so that their next call
+		// starts anew.
+		c.forget(redisKey, f)
+		close(f.done)
 		return
 	}
 	c.keep(redisKey, record, ttl)

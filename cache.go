@@ -119,11 +119,15 @@ func (c *Cache) Get[T any](ctx context.Context, key string, ttl time.Duration, l
 	if read.allowStale {
 		record = c.local.get(redisKey)
 	}
-	if record != nil {
-		stale, err = isStale(record)
-	} else {
+	if record == nil {
 		source = SourceRedis
-		record, stale, err = c.read(ctx, redisKey)
+		record, err = c.rdb.Get(ctx, redisKey).Bytes()
+		if errors.Is(err, redis.Nil) {
+			record, err = nil, nil
+		}
+	}
+	if err == nil && record != nil {
+		stale, err = isStale(record)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return zero, ctxErr
@@ -133,7 +137,7 @@ func (c *Cache) Get[T any](ctx context.Context, key string, ttl time.Duration, l
 		if value, err = decode[T](record); err == nil {
 			if stale {
 				// Refresh without waiting.
-				c.join(ctx, redisKey, ttl, load, true, source == SourceLocal)
+				c.join(ctx, redisKey, ttl, load, true)
 			} else if source == SourceRedis {
 				c.keep(redisKey, record, ttl)
 			}
@@ -149,7 +153,7 @@ func (c *Cache) Get[T any](ctx context.Context, key string, ttl time.Duration, l
 		c.report("read", err)
 	}
 	// AllowStale(false) does not take the record from the local tier.
-	f := c.join(ctx, redisKey, ttl, load, read.allowStale, false)
+	f := c.join(ctx, redisKey, ttl, load, read.allowStale)
 	select {
 	case <-ctx.Done():
 		return zero, ctx.Err()
@@ -164,21 +168,6 @@ func (c *Cache) Get[T any](ctx context.Context, key string, ttl time.Duration, l
 	}
 	c.observe(key, f.source, false)
 	return value, nil
-}
-
-// read gets the record of redisKey from Redis. A nil record is a miss.
-func (c *Cache) read(ctx context.Context, redisKey string) (record []byte, stale bool, err error) {
-	record, err = c.rdb.Get(ctx, redisKey).Bytes()
-	if errors.Is(err, redis.Nil) {
-		return nil, false, nil
-	}
-	if err == nil {
-		stale, err = isStale(record)
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	return record, stale, nil
 }
 
 // keep puts record in the local tier for as long as it may be served, fresh or
