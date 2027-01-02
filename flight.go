@@ -1,0 +1,78 @@
+package cache
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// flight is the one load of a key that its concurrent callers share. record and
+// err are set before done closes.
+type flight struct {
+	done   chan struct{}
+	record []byte
+	err    error
+}
+
+// join returns the flight of redisKey, starting it if there is none. The flight
+// is detached from the cancellation of the caller that started it.
+func (c *Cache) join[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error)) *flight {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if f := c.flights[redisKey]; f != nil {
+		return f
+	}
+	f := &flight{done: make(chan struct{})}
+	c.flights[redisKey] = f
+	go c.run(context.WithoutCancel(ctx), redisKey, ttl, load, f)
+	return f
+}
+
+// run hands the record to the waiters, and keeps it locally, before it writes
+// it. The flight stays joinable until the write has ended, so a key is not
+// loaded again meanwhile.
+func (c *Cache) run[T any](ctx context.Context, redisKey string, ttl time.Duration, load func(context.Context) (T, error), f *flight) {
+	record, err := c.load(ctx, ttl, load)
+	if err != nil {
+		c.report("load", err)
+		f.err = err
+		// Leave the map before waking the waiters, so that their next call
+		// starts anew.
+		c.forget(redisKey, f)
+		close(f.done)
+		return
+	}
+	c.keep(redisKey, record, ttl)
+	f.record = record
+	close(f.done)
+	// Zero, for TTL 0, sets no expiry.
+	if err := c.rdb.Set(ctx, redisKey, record, ttl*time.Duration(c.options.redisTTLFactor)).Err(); err != nil {
+		c.report("write", err)
+	}
+	c.forget(redisKey, f)
+}
+
+// forget removes f, unless Delete already made room for another flight.
+func (c *Cache) forget(redisKey string, f *flight) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.flights[redisKey] == f {
+		delete(c.flights, redisKey)
+	}
+}
+
+// load calls the loader and encodes its value.
+func (c *Cache) load[T any](ctx context.Context, ttl time.Duration, load func(context.Context) (T, error)) (record []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("cache: load panic: %v", r)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(ctx, c.options.loadTimeout)
+	defer cancel()
+	value, err := load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return encode(value, ttl)
+}

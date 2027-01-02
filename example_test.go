@@ -9,17 +9,22 @@ import (
 )
 
 func ExampleNew() {
-	rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379", ContextTimeoutEnabled: true, MaxRetries: -1})
+	rdb := redis.NewClient(&redis.Options{
+		Addr:                  "localhost:6379",
+		ContextTimeoutEnabled: true,
+		DialTimeout:           100 * time.Millisecond,
+		DialerRetries:         1,
+		ReadTimeout:           100 * time.Millisecond,
+		WriteTimeout:          100 * time.Millisecond,
+		PoolTimeout:           100 * time.Millisecond,
+		MaxRetries:            -1,
+	})
 	defer rdb.Close()
-	c := cache.New(rdb)
+	c := cache.New(rdb, 64<<20)
 	defer c.Close()
 	ctx := context.Background()
-	var value string
-	_ = c.GetObject(ctx, "tenant:resource", &value, time.Minute, func() (any, error) {
-		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		defer cancel()
-		return loadFromSource(loadCtx)
-	})
+	value, err := c.Get(ctx, "tenant:resource", time.Minute, loadFromSource)
+	_, _ = value, err
 	_ = c.Delete(ctx, "tenant:resource")
 }
 

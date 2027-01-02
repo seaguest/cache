@@ -2,175 +2,169 @@ package cache
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
-type fakeValue struct {
-	data    []byte
-	expires time.Time
-}
-type fakeStore struct {
-	mu          sync.Mutex
-	data        map[string]fakeValue
-	fail        bool
-	failSet     bool
-	failPublish bool
-	calls       int
-	reads       int
-	fills       int
-}
-type fakeConn struct{ s *fakeStore }
-type fakeHook struct {
-	fn func(context.Context, string, ...any) (any, error)
+// fakeRedis answers GET, SET, DEL and PUBLISH from memory through a client hook.
+type fakeRedis struct {
+	mu               sync.Mutex
+	data             map[string]string
+	ttl              map[string]time.Duration
+	failGet, failSet error
+	gets, sets       int
+	holdSet          chan struct{} // if set, SET waits for it
 }
 
-func (h fakeHook) DialHook(next redis.DialHook) redis.DialHook { return next }
-func (h fakeHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return next
+func (f *fakeRedis) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (f *fakeRedis) ProcessPipelineHook(redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		process := f.ProcessHook(nil)
+		for _, cmd := range cmds {
+			if err := process(ctx, cmd); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 }
-func (h fakeHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+func (f *fakeRedis) ProcessHook(redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
+		if err := ctx.Err(); err != nil {
+			cmd.SetErr(err)
+			return err
+		}
+		if cmd.Name() == "set" && f.holdSet != nil {
+			<-f.holdSet
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		args := cmd.Args()
-		value, err := h.fn(ctx, strings.ToUpper(args[0].(string)), args[1:]...)
-		switch c := cmd.(type) {
-		case *redis.Cmd:
-			c.SetVal(value)
-		case *redis.StatusCmd:
-			if value != nil {
-				c.SetVal(value.(string))
+		key := args[1].(string)
+		var err error
+		switch cmd.Name() {
+		case "get":
+			f.gets++
+			value, ok := f.data[key]
+			switch {
+			case f.failGet != nil:
+				err = f.failGet
+			case !ok:
+				err = redis.Nil
+			default:
+				cmd.(*redis.StringCmd).SetVal(value)
 			}
-		case *redis.IntCmd:
-			if value != nil {
-				c.SetVal(value.(int64))
+		case "set":
+			f.sets++
+			if err = f.failSet; err == nil {
+				f.data[key] = string(args[2].([]byte))
+				f.ttl[key] = 0
+				if len(args) == 5 {
+					f.ttl[key] = time.Duration(args[4].(int64)) * time.Second
+				}
 			}
+		case "del":
+			delete(f.data, key)
+		case "publish":
+		default:
+			err = errors.New("unsupported " + cmd.Name())
 		}
 		cmd.SetErr(err)
 		return err
 	}
 }
-func fakeClient(tb testing.TB, fn func(context.Context, string, ...any) (any, error)) *redis.Client {
-	r := redis.NewClient(&redis.Options{Addr: "unused", ContextTimeoutEnabled: true})
-	tb.Cleanup(func() { _ = r.Close() })
-	r.AddHook(fakeHook{fn: fn})
-	return r
+
+// staleRecord returns a stored record of value that is already stale.
+func staleRecord(t *testing.T, value string) string {
+	t.Helper()
+	record, err := encode(value, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary.BigEndian.PutUint64(record, 1)
+	return string(record)
 }
-func (c fakeConn) DoContext(ctx context.Context, cmd string, args ...any) (any, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	s := c.s
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.calls++
-	if s.fail {
-		return nil, errors.New("redis unavailable")
-	}
-	get := func(key string) (any, int64) {
-		v, ok := s.data[key]
-		if !ok {
-			return nil, -2
-		}
-		if v.expires.IsZero() {
-			return string(v.data), -1
-		}
-		d := time.Until(v.expires)
-		if d <= 0 {
-			delete(s.data, key)
-			return nil, -2
-		}
-		return string(v.data), d.Milliseconds()
-	}
-	switch cmd {
-	case "PING":
-		return "PONG", nil
-	case "DEL":
-		var n int64
-		for _, x := range args {
-			k := x.(string)
-			if _, ok := s.data[k]; ok {
-				n++
-				delete(s.data, k)
-			}
-		}
-		return n, nil
-	case "PUBLISH":
-		if s.failPublish {
-			return nil, errors.New("publish unavailable")
-		}
-		return int64(1), nil
-	case "EVAL":
-		switch args[0].(string) {
-		case redisReadScript:
-			s.reads++
-			v, ttl := get(args[2].(string))
-			return []any{v, ttl}, nil
-		case redisClaimScript:
-			key, mk := args[2].(string), args[3].(string)
-			id := args[4].(string)
-			v, _ := get(mk)
-			if v == nil {
-				s.data[mk] = fakeValue{data: []byte(id), expires: time.Now().Add(time.Hour)}
-			}
-			m, _ := get(mk)
-			data, ttl := get(key)
-			return []any{m, data, ttl}, nil
-		case redisFillScript:
-			if s.failSet {
-				return nil, errors.New("write unavailable")
-			}
-			key, mk := args[2].(string), args[3].(string)
-			v, _ := get(mk)
-			if v == nil || v.(string) != args[4].(string) {
-				return int64(0), nil
-			}
-			ttl := args[6].(int64)
-			freshUntil := args[7].(int64)
-			if !time.Now().Before(time.UnixMilli(freshUntil)) {
-				return int64(0), nil
-			}
-			delete(s.data, mk)
-			item := fakeValue{data: append([]byte(nil), args[5].([]byte)...)}
-			if ttl > 0 {
-				item.expires = time.UnixMilli(ttl)
-			}
-			s.data[key] = item
-			s.fills++
-			return int64(1), nil
-		}
-	}
-	return nil, fmt.Errorf("unsupported %s", cmd)
+
+type errorLog struct {
+	mu     sync.Mutex
+	errors []error
 }
-func newTestClient(tb testing.TB) (*client, *fakeStore) {
-	s := &fakeStore{data: map[string]fakeValue{}}
-	opts := newOptions(OnError(func(context.Context, error) {}))
-	opts.namespace = "test"
-	opts.separator = "#"
-	opts.redisTTLFactor = 4
-	opts.allowStale = true
-	workCtx, cancelWork := context.WithCancel(context.Background())
-	c := &client{workCtx: workCtx, cancelWork: cancelWork, rdb: fakeClient(tb, fakeConn{s}.DoContext), options: opts, mem: newLocal(), loads: map[string]*load{}, loadHandoff: make(chan loadRequest)}
-	c.metric.prefix = "test:"
-	c.metric.separator = "#"
-	return c, s
+
+func (l *errorLog) add(err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.errors = append(l.errors, err)
 }
-func waitFill(c *client, key string) {
-	c.mu.Lock()
-	w := c.loads[c.namespacedKey(key)]
-	c.mu.Unlock()
-	if w != nil {
-		<-w.done
+
+func (l *errorLog) take() []error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	errs := l.errors
+	l.errors = nil
+	return errs
+}
+
+// newTestCache returns a cache that is not subscribed to invalidations.
+func newTestCache(t testing.TB, opts ...Option) (*Cache, *fakeRedis, *errorLog) {
+	fake := &fakeRedis{data: map[string]string{}, ttl: map[string]time.Duration{}}
+	log := &errorLog{}
+	return newPeer(t, fake, append([]Option{OnError(log.add)}, opts...)...), fake, log
+}
+
+// newPeer returns another cache on the same data.
+func newPeer(t testing.TB, fake *fakeRedis, opts ...Option) *Cache {
+	rdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
+	t.Cleanup(func() { _ = rdb.Close() })
+	rdb.AddHook(fake)
+	return newCache(rdb, 1<<20, append([]Option{Namespace("test")}, opts...)...)
+}
+
+func value[T any](v T) func(context.Context) (T, error) {
+	return func(context.Context) (T, error) { return v, nil }
+}
+
+func unexpected[T any](context.Context) (T, error) { panic("unexpected load") }
+
+func mustGet[T any](t *testing.T, c *Cache, key string, load func(context.Context) (T, error), opts ...GetOption) T {
+	t.Helper()
+	got, err := c.Get(context.Background(), key, time.Minute, load, opts...)
+	if err != nil {
+		t.Fatal(err)
 	}
+	return got
+}
+
+// settle waits for the writes that Get does not wait for.
+func settle(c *Cache) {
+	for {
+		c.mu.Lock()
+		n := len(c.flights)
+		c.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// mustStore is mustGet followed by the end of its write.
+func mustStore[T any](t *testing.T, c *Cache, key string, load func(context.Context) (T, error), opts ...GetOption) T {
+	t.Helper()
+	got := mustGet(t, c, key, load, opts...)
+	settle(c)
+	return got
 }
 
 type sample struct {
@@ -179,1173 +173,357 @@ type sample struct {
 }
 
 func TestReadThroughAndIsolation(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	var loads atomic.Int32
-	loader := func() (any, error) {
-		loads.Add(1)
-		return &sample{Name: "first", Values: map[string][]int{"a": {1, 2}}}, nil
-	}
-	var first, second sample
-	if err := c.GetObject(context.Background(), "key", &first, time.Minute, loader); err != nil {
-		t.Fatal(err)
-	}
-	waitFill(c, "key")
+	var reads []Source
+	c, fake, _ := newTestCache(t, OnRead(func(_ string, source Source, _ bool) { reads = append(reads, source) }))
+	load := value(&sample{Values: map[string][]int{"a": {1, 2}}})
+	first := mustStore(t, c, "key", load)
 	first.Values["a"][0] = 9
-	if err := c.GetObject(context.Background(), "key", &second, time.Minute, loader); err != nil {
-		t.Fatal(err)
+	second := mustGet(t, c, "key", unexpected[*sample])
+	third := mustGet(t, newPeer(t, fake, OnRead(c.options.onRead)), "key", unexpected[*sample])
+	if second.Values["a"][0] != 1 || third.Values["a"][0] != 1 {
+		t.Fatalf("second=%+v third=%+v", second, third)
 	}
-	if second.Values["a"][0] != 1 || loads.Load() != 1 {
-		t.Fatalf("second=%+v loads=%d", second, loads.Load())
+	if !slices.Equal(reads, []Source{SourceLoader, SourceLocal, SourceRedis}) {
+		t.Fatal(reads)
 	}
-	c.mem.clear()
-	var third sample
-	if err := c.GetObject(context.Background(), "key", &third, time.Minute, loader); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(second, third) || loads.Load() != 1 {
-		t.Fatalf("L2=%+v loads=%d", third, loads.Load())
+	if fake.ttl["test:key"] != 4*time.Minute {
+		t.Fatal(fake.ttl)
 	}
 }
-func TestCancelDoesNotMutateDestination(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	start, release := make(chan struct{}), make(chan struct{})
-	ctx, cancel := context.WithCancel(context.Background())
-	var dst sample
-	result := make(chan error, 1)
-	go func() {
-		result <- c.GetObject(ctx, "key", &dst, time.Minute, func() (any, error) { close(start); <-release; return sample{Name: "late"}, nil })
-	}()
-	<-start
-	cancel()
-	if err := <-result; !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
+
+func TestProtoAndNil(t *testing.T) {
+	c, fake, _ := newTestCache(t)
+	message, _ := structpb.NewStruct(map[string]any{"n": "original"})
+	for name, want := range map[string]*structpb.Struct{"full": message, "empty": {}, "nil": nil} {
+		mustStore(t, c, name, value(want))
+		for _, from := range []*Cache{c, newPeer(t, fake)} {
+			got := mustGet(t, from, name, unexpected[*structpb.Struct])
+			if (got == nil) != (want == nil) || !proto.Equal(got, want) {
+				t.Fatalf("%s: %v", name, got)
+			}
+		}
 	}
-	dst.Name = "caller"
-	close(release)
-	waitFill(c, "key")
-	if dst.Name != "caller" {
-		t.Fatal(dst)
+	null := mustStore(t, c, "null", value(structpb.NewNullValue()))
+	if _, ok := null.GetKind().(*structpb.Value_NullValue); !ok {
+		t.Fatalf("explicit null: %v", null)
 	}
-}
-func TestDeleteFencesLateLoad(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	started, release := make(chan struct{}), make(chan struct{})
-	done := make(chan error, 1)
-	go func() {
-		var x string
-		done <- c.GetObject(context.Background(), "key", &x, time.Minute, func() (any, error) { close(started); <-release; return "old", nil })
-	}()
-	<-started
-	if err := c.Delete(context.Background(), "key"); err != nil {
-		t.Fatal(err)
-	}
-	var fresh string
-	if err := c.GetObject(context.Background(), "key", &fresh, time.Minute, func() (any, error) { return "new", nil }); err != nil {
-		t.Fatal(err)
-	}
-	waitFill(c, "key")
-	close(release)
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	c.mem.clear()
-	var result string
-	if err := c.GetObject(context.Background(), "key", &result, time.Minute, func() (any, error) { return "unexpected", nil }); err != nil {
-		t.Fatal(err)
-	}
-	if result != "new" {
-		t.Fatalf("got %q", result)
+	for range 2 {
+		if got := mustStore(t, c, "nil-list", value([]string(nil))); got != nil {
+			t.Fatal(got)
+		}
+		if got := mustStore(t, c, "empty-list", value([]string{})); got == nil {
+			t.Fatal("empty list became nil")
+		}
+		if got := mustStore(t, c, "nil-pointer", value((*sample)(nil))); got != nil {
+			t.Fatal(got)
+		}
 	}
 }
-func TestFailureUsesLocal(t *testing.T) {
-	c, s := newTestClient(t)
-	defer c.Close()
-	s.fail = true
-	var x string
-	if err := c.GetObject(context.Background(), "k", &x, time.Minute, func() (any, error) { return "ok", nil }); err != nil {
+
+func TestTTL(t *testing.T) {
+	c, fake, _ := newTestCache(t)
+	for _, ttl := range []time.Duration{-time.Second, time.Millisecond, 1 << 62} {
+		if _, err := c.Get(context.Background(), "k", ttl, unexpected[int]); !errors.Is(err, ErrInvalidTTL) {
+			t.Fatal(ttl, err)
+		}
+	}
+	if _, err := c.Get(context.Background(), "k", 0, value(1)); err != nil {
 		t.Fatal(err)
 	}
-	waitFill(c, "k")
-	if err := c.GetObject(context.Background(), "k", &x, time.Minute, func() (any, error) { t.Error("unexpected load"); return "", nil }); err != nil {
-		t.Fatal(err)
+	settle(c)
+	if fake.ttl["test:k"] != 0 || !strings.HasPrefix(fake.data["test:k"], "\x00\x00\x00\x00\x00\x00\x00\x00") {
+		t.Fatalf("%v %q", fake.ttl, fake.data["test:k"])
 	}
 }
-func TestProtoIsolation(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	p, _ := structpb.NewStruct(map[string]any{"nested": map[string]any{"n": "original"}})
-	var first structpb.Struct
-	if err := c.GetObject(context.Background(), "proto", &first, time.Minute, func() (any, error) { return p, nil }); err != nil {
+
+func TestStaleRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var stale atomic.Int32
+		c, fake, _ := newTestCache(t, OnRead(func(_ string, _ Source, s bool) {
+			if s {
+				stale.Add(1)
+			}
+		}))
+		fake.data["test:k"] = staleRecord(t, "old")
+		var loads atomic.Int32
+		release := make(chan struct{})
+		load := func(context.Context) (string, error) { loads.Add(1); <-release; return "new", nil }
+		for range 3 {
+			if got := mustGet(t, c, "k", load); got != "old" {
+				t.Fatal(got)
+			}
+		}
+		strict := make(chan string)
+		go func() { strict <- mustGet(t, c, "k", load, AllowStale(false)) }()
+		synctest.Wait()
+		close(release)
+		if got := <-strict; got != "new" {
+			t.Fatal(got)
+		}
+		synctest.Wait()
+		if got := mustGet(t, c, "k", unexpected[string]); got != "new" || loads.Load() != 1 || stale.Load() != 3 {
+			t.Fatal(got, loads.Load(), stale.Load())
+		}
+	})
+}
+
+// A record that is stale locally is served and loaded again without a read of
+// Redis.
+func TestStaleLocalRecord(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, fake, _ := newTestCache(t)
+		get := func(want string, load func(context.Context) (string, error)) {
+			t.Helper()
+			got, err := c.Get(context.Background(), "k", time.Second, load)
+			if err != nil || got != want {
+				t.Fatal(got, err)
+			}
+			synctest.Wait()
+		}
+		get("old", value("old"))
+		time.Sleep(2 * time.Second)
+		gets := fake.gets
+		get("old", value("new"))
+		get("new", unexpected[string])
+		if fake.gets != gets {
+			t.Fatal(fake.gets - gets)
+		}
+	})
+}
+
+func TestOneLoadPerKeyDetachedFromCallers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, fake, log := newTestCache(t, LoadTimeout(time.Minute))
+		type contextKey struct{}
+		ctx, cancel := context.WithCancel(context.WithValue(context.Background(), contextKey{}, "kept"))
+		var loads atomic.Int32
+		release := make(chan struct{})
+		load := func(ctx context.Context) (string, error) {
+			loads.Add(1)
+			<-release
+			if _, ok := ctx.Deadline(); !ok || ctx.Value(contextKey{}) != "kept" {
+				return "", errors.New("wrong load context")
+			}
+			return "v", ctx.Err()
+		}
+		first := make(chan error)
+		go func() {
+			_, err := c.Get(ctx, "k", time.Minute, load)
+			first <- err
+		}()
+		synctest.Wait()
+		results := make(chan string)
+		for range 4 {
+			go func() { results <- mustGet(t, c, "k", unexpected[string]) }()
+		}
+		synctest.Wait()
+		cancel()
+		if err := <-first; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		close(release)
+		for range 4 {
+			if got := <-results; got != "v" {
+				t.Fatal(got)
+			}
+		}
+		synctest.Wait() // for the write
+		if loads.Load() != 1 || fake.sets != 1 || len(log.take()) != 0 {
+			t.Fatal(loads.Load(), fake.sets)
+		}
+		_, err := c.Get(context.Background(), "slow", time.Minute, func(ctx context.Context) (string, error) {
+			<-ctx.Done()
+			return "", ctx.Err()
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || len(log.take()) != 1 {
+			t.Fatal(err)
+		}
+	})
+}
+
+// A caller has its value before the write ends, and one that arrives meanwhile
+// joins the flight instead of loading.
+func TestValueBeforeWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, fake, _ := newTestCache(t)
+		fake.holdSet = make(chan struct{})
+		if got := mustGet(t, c, "k", value("v")); got != "v" {
+			t.Fatal(got)
+		}
+		if got := mustGet(t, c, "k", unexpected[string]); got != "v" || fake.sets != 0 {
+			t.Fatal(got, fake.sets)
+		}
+		// Not served locally, so it joins.
+		if got := mustGet(t, c, "k", unexpected[string], AllowStale(false)); got != "v" || fake.gets != 2 {
+			t.Fatal(got, fake.gets)
+		}
+		close(fake.holdSet)
+		synctest.Wait()
+		if fake.sets != 1 || len(c.flights) != 0 {
+			t.Fatal(fake.sets, len(c.flights))
+		}
+	})
+}
+
+func TestErrors(t *testing.T) {
+	down := errors.New("down")
+	c, fake, log := newTestCache(t)
+	expect := func(n int, cause error) {
+		t.Helper()
+		errs := log.take()
+		if len(errs) != n || n > 0 && cause != nil && !errors.Is(errs[0], cause) {
+			t.Fatal(errs)
+		}
+	}
+	// A failed load is returned, reported once and not cached.
+	_, err := c.Get(context.Background(), "k", time.Minute, func(context.Context) (string, error) { return "", down })
+	if !errors.Is(err, down) || fake.sets != 0 {
+		t.Fatal(err, fake.sets)
+	}
+	expect(1, down)
+	_, err = c.Get(context.Background(), "k", time.Minute, func(context.Context) (string, error) { panic("boom") })
+	if err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatal(err)
 	}
-	waitFill(c, "proto")
-	first.Fields["nested"].GetStructValue().Fields["n"] = structpb.NewStringValue("changed")
-	var second structpb.Struct
-	if err := c.GetObject(context.Background(), "proto", &second, time.Minute, func() (any, error) { return nil, errors.New("unexpected") }); err != nil {
-		t.Fatal(err)
-	}
-	if got := second.Fields["nested"].GetStructValue().Fields["n"].GetStringValue(); got != "original" {
+	expect(1, nil)
+	// A failed write still returns the value.
+	fake.failSet = down
+	if got := mustStore(t, c, "k", value("v")); got != "v" {
 		t.Fatal(got)
 	}
-	c.mem.clear()
-	var third *structpb.Struct
-	if err := c.GetObject(context.Background(), "proto", &third, time.Minute, func() (any, error) { return nil, errors.New("unexpected") }); err != nil {
-		t.Fatal(err)
+	expect(1, down)
+	fake.failSet = nil
+	// A failed read is a miss.
+	c.local.clear()
+	fake.failGet = down
+	if got := mustStore(t, c, "k", value("v")); got != "v" {
+		t.Fatal(got)
 	}
-	if third.GetFields()["nested"].GetStructValue().Fields["n"].GetStringValue() != "original" {
-		t.Fatal(third)
+	expect(1, down)
+	fake.failGet = nil
+	// So is a corrupt record, which is overwritten.
+	for _, corrupt := range []string{"short", "\x00\x00\x00\x00\x00\x00\x00\x00{"} {
+		c.local.clear()
+		fake.data["test:k"] = corrupt
+		if got := mustStore(t, c, "k", value("reloaded")); got != "reloaded" {
+			t.Fatal(got)
+		}
+		expect(1, nil)
+		mustGet(t, c, "k", unexpected[string])
+		expect(0, nil)
 	}
 }
-func TestNullResetsDestination(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	load := func() (any, error) { var s []string; return s, nil }
-	for i := range 3 {
-		if i == 2 {
-			c.mem.clear()
-		}
-		dst := []string{"old"}
-		if err := c.GetObject(context.Background(), "nil", &dst, time.Minute, load); err != nil {
+
+func TestDelete(t *testing.T) {
+	c, fake, _ := newTestCache(t)
+	mustStore(t, c, "k", value(1))
+	if err := c.Delete(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustStore(t, c, "k", value(2)); got != 2 {
+		t.Fatal(got)
+	}
+	// AllowStale(false) skips the local tier.
+	delete(fake.data, "test:k")
+	if got := mustGet(t, c, "k", unexpected[int]); got != 2 {
+		t.Fatal(got)
+	}
+	if got := mustStore(t, c, "k", value(3), AllowStale(false)); got != 3 {
+		t.Fatal(got)
+	}
+}
+
+// Delete is visible at once also while the write of the deleted value is pending.
+func TestDeleteDuringWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, fake, _ := newTestCache(t)
+		fake.holdSet = make(chan struct{})
+		mustGet(t, c, "k", value(1))
+		synctest.Wait()
+		if err := c.Delete(context.Background(), "k"); err != nil {
 			t.Fatal(err)
 		}
-		waitFill(c, "nil")
-		if dst != nil {
-			t.Fatalf("%d: %#v", i, dst)
+		if got := mustGet(t, c, "k", value(2)); got != 2 {
+			t.Fatal(got)
 		}
-	}
-}
-func TestInvalidTTLAndTarget(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	load := func() (any, error) { return "value", nil }
-	var out string
-	for _, ttl := range []time.Duration{-time.Second, time.Millisecond} {
-		if !errors.Is(c.GetObject(context.Background(), "k", &out, ttl, load), ErrInvalidTTL) {
-			t.Fatal(ttl)
+		close(fake.holdSet)
+		synctest.Wait()
+		if len(c.flights) != 0 {
+			t.Fatal(c.flights)
 		}
-	}
-	if c.GetObject(context.Background(), "k", out, time.Second, load) == nil {
-		t.Fatal("expected target error")
-	}
-}
-
-func (c fakeConn) ReceiveContext(context.Context) (any, error) { return nil, nil }
-
-func TestStaleWaiterRespectsDeadlineAndErrorPrecedence(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	key := c.namespacedKey("key")
-	w := &load{staleReady: make(chan struct{}), ready: make(chan struct{}), done: make(chan struct{}), stale: &entry{value: "old", serveUntil: time.Now().Add(time.Minute)}, err: errors.New("source down")}
-	close(w.staleReady)
-	close(w.ready)
-	close(w.done)
-	var got string
-	if err := c.waitLoad(context.Background(), key, w, &got, true); err != nil || got != "old" {
-		t.Fatalf("usable stale = %q, %v", got, err)
-	}
-	w.stale = &entry{value: "old", serveUntil: time.Now().Add(-time.Second)}
-	if err := c.waitLoad(context.Background(), key, w, &got, true); err == nil || err.Error() != "source down" {
-		t.Fatalf("expired stale error %v", err)
-	}
-	w.err = nil
-	w.result = &entry{value: "new"}
-	w.stale = &entry{value: "old", serveUntil: time.Now().Add(time.Minute)}
-	if err := c.waitLoad(context.Background(), key, w, &got, true); err != nil || got != "new" {
-		t.Fatalf("fresh result = %q, %v", got, err)
-	}
-}
-func TestProtoExplicitNullOnRedis(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	v := structpb.NewNullValue()
-	load := func() (any, error) { return v, nil }
-	var first structpb.Value
-	if err := c.GetObject(context.Background(), "nullproto", &first, time.Minute, load); err != nil {
-		t.Fatal(err)
-	}
-	waitFill(c, "nullproto")
-	c.mem.clear()
-	var second structpb.Value
-	if err := c.GetObject(context.Background(), "nullproto", &second, time.Minute, load); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := second.Kind.(*structpb.Value_NullValue); !ok {
-		t.Fatalf("expected explicit null, got %v", &second)
-	}
-}
-
-func TestFillDeadlineIncludesConnectionWait(t *testing.T) {
-	c, s := newTestClient(t)
-	defer c.Close()
-	key := c.namespacedKey("deadline")
-	s.data[markerKey(key)] = fakeValue{data: []byte("id"), expires: time.Now().Add(time.Hour)}
-	entered, release := make(chan struct{}), make(chan struct{})
-	c.rdb = fakeClient(t, func(ctx context.Context, cmd string, args ...any) (any, error) {
-		close(entered)
-		<-release
-		return fakeConn{s}.DoContext(ctx, cmd, args...)
 	})
-	deadline := time.Now().Add(50 * time.Millisecond)
-	result := make(chan error, 1)
-	go func() {
-		_, err := c.fillRedis(key, "id", []byte(`{"value":"old","fresh_until":1}`), deadline, deadline)
-		result <- err
-	}()
-	<-entered
-	<-time.After(time.Until(deadline) + time.Millisecond)
-	close(release)
-	if err := <-result; err != nil {
-		t.Fatal(err)
-	}
-	s.mu.Lock()
-	_, stored := s.data[key]
-	_, marker := s.data[markerKey(key)]
-	s.mu.Unlock()
-	if stored || !marker {
-		t.Fatalf("expired fill stored=%v marker retained=%v", stored, marker)
-	}
 }
-func TestDeleteCanceledOrClosedDoesNotAcquire(t *testing.T) {
-	c, _ := newTestClient(t)
-	var gets atomic.Int32
-	c.rdb = fakeClient(t, func(context.Context, string, ...any) (any, error) { gets.Add(1); return nil, errors.New("unexpected") })
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if !errors.Is(c.Delete(ctx, "x"), context.Canceled) {
-		t.Fatal("expected canceled")
+
+func TestDisabled(t *testing.T) {
+	d, fake, _ := newTestCache(t, Disabled(true))
+	for i := range 2 {
+		if got := mustGet(t, d, "k", value(i)); got != i {
+			t.Fatal(got)
+		}
 	}
-	c.Close()
-	if !errors.Is(c.Delete(context.Background(), "x"), errClosed) {
-		t.Fatal("expected closed")
-	}
-	if gets.Load() != 0 {
-		t.Fatalf("acquired %d times", gets.Load())
+	if fake.gets != 0 || fake.sets != 0 {
+		t.Fatal(fake.gets, fake.sets)
 	}
 }
 
-func TestProtoExplicitNullPointerOnRedis(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	v := structpb.NewNullValue()
-	load := func() (any, error) { return v, nil }
-	var first *structpb.Value
-	if err := c.GetObject(context.Background(), "nullptrproto", &first, time.Minute, load); err != nil {
-		t.Fatal(err)
-	}
-	waitFill(c, "nullptrproto")
-	c.mem.clear()
-	var second *structpb.Value
-	if err := c.GetObject(context.Background(), "nullptrproto", &second, time.Minute, load); err != nil {
-		t.Fatal(err)
-	}
-	if second == nil {
-		t.Fatal("explicit null message became nil pointer")
-	}
-	if _, ok := second.Kind.(*structpb.Value_NullValue); !ok {
-		t.Fatalf("expected explicit null, got %v", second)
-	}
-}
-func TestNilProtoPointerIsDistinctFromExplicitNull(t *testing.T) {
-	c, s := newTestClient(t)
-	defer c.Close()
-	var nilMessage *structpb.Value
-	loader := func() (any, error) { return nilMessage, nil }
-	for i := range 3 {
-		if i == 2 {
-			c.mem.clear()
-		}
-		dst := structpb.NewStringValue("old")
-		if err := c.GetObject(context.Background(), "nilproto", &dst, time.Minute, loader); err != nil {
-			t.Fatal(err)
-		}
-		waitFill(c, "nilproto")
-		if dst != nil {
-			t.Fatalf("path %d: got %v", i, dst)
-		}
-	}
-	s.mu.Lock()
-	raw := append([]byte(nil), s.data[c.namespacedKey("nilproto")].data...)
-	s.mu.Unlock()
-	var item map[string]any
-	if err := json.Unmarshal(raw, &item); err != nil {
-		t.Fatal(err)
-	}
-	if item["nil"] != true {
-		t.Fatalf("no nil discriminator: %s", raw)
-	}
-}
-func TestOrdinaryNilUsesDiscriminator(t *testing.T) {
-	c, s := newTestClient(t)
-	defer c.Close()
-	var dst []string
-	if err := c.GetObject(context.Background(), "nil-list", &dst, time.Minute, func() (any, error) { var v []string; return v, nil }); err != nil {
-		t.Fatal(err)
-	}
-	waitFill(c, "nil-list")
-	s.mu.Lock()
-	raw := append([]byte(nil), s.data[c.namespacedKey("nil-list")].data...)
-	s.mu.Unlock()
-	var item map[string]any
-	if err := json.Unmarshal(raw, &item); err != nil {
-		t.Fatal(err)
-	}
-	if item["nil"] != true {
-		t.Fatalf("missing nil discriminator: %s", raw)
-	}
-}
-
-func TestMixedPoliciesShareRefresh(t *testing.T) {
-	c, s := newTestClient(t)
-	defer c.Close()
-	key := c.namespacedKey("mixed")
-	s.data[key] = fakeValue{data: []byte(fmt.Sprintf(`{"value":"old","fresh_until":%d}`, time.Now().Add(-time.Second).UnixMilli())), expires: time.Now().Add(time.Minute)}
-	started, release := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
-	loader := func() (any, error) { calls.Add(1); close(started); <-release; return "new", nil }
-	strict := make(chan string, 1)
-	failure := make(chan error, 1)
-	go func() {
-		var v string
-		err := c.GetObject(context.Background(), "mixed", &v, time.Minute, loader, AllowStale(false))
-		strict <- v
-		failure <- err
-	}()
-	<-started
-	var stale string
-	if err := c.GetObject(context.Background(), "mixed", &stale, time.Minute, loader); err != nil || stale != "old" {
-		close(release)
-		t.Fatalf("stale=%q err=%v", stale, err)
-	}
-	close(release)
-	fresh := <-strict
-	if err := <-failure; err != nil || fresh != "new" || calls.Load() != 1 {
-		t.Fatalf("fresh=%q calls=%d err=%v", fresh, calls.Load(), err)
-	}
-}
-func TestCloseDetachesBlockedLoader(t *testing.T) {
-	c, _ := newTestClient(t)
-	started, release := make(chan struct{}), make(chan struct{})
-	returned := make(chan error, 1)
-	go func() {
-		var value string
-		returned <- c.GetObject(context.Background(), "k", &value, time.Minute, func() (any, error) { close(started); <-release; return "late", nil })
-	}()
-	<-started
-	c.mu.Lock()
-	work := c.loads[c.namespacedKey("k")]
-	c.mu.Unlock()
-	if err := c.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if !errors.Is(<-returned, errClosed) {
-		t.Fatal("waiter was not closed")
-	}
-	close(release)
-	<-work.done
-	if c.mem.get(c.namespacedKey("k")) != nil {
-		t.Fatal("closed client installed late value")
-	}
-	if err := c.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestInvalidRecordAndTypeMismatch(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		body    []byte
-		replace bool
-	}{
-		{"malformed", []byte("not-json"), true},
-		{"missing-value", []byte(`{"fresh_until":0}`), true},
-		{"invalid-nil", []byte(`{"value":42,"fresh_until":0,"nil":true}`), true},
-		{"malformed-expiry", []byte(`{"value":42,"fresh_until":"broken"}`), true},
-		{"incompatible", []byte(fmt.Sprintf(`{"value":{"Name":"other"},"fresh_until":%d}`, time.Now().Add(time.Minute).UnixMilli())), false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c, s := newTestClient(t)
-			defer c.Close()
-			key := c.namespacedKey("key")
-			s.data[key] = fakeValue{data: tc.body, expires: time.Now().Add(time.Minute)}
-			var dst int
-			if err := c.GetObject(context.Background(), "key", &dst, time.Minute, func() (any, error) { return 42, nil }); err != nil || dst != 42 {
-				t.Fatalf("value=%d error=%v", dst, err)
+func TestLocalLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _, _ := newTestCache(t)
+		// With the default factor a record is stale for three more TTLs.
+		for _, test := range []struct {
+			ttl, local time.Duration
+		}{{0, time.Minute}, {time.Hour, time.Minute}, {time.Second, 4 * time.Second}} {
+			record, err := encode("v", test.ttl)
+			if err != nil {
+				t.Fatal(err)
 			}
-			waitFill(c, "key")
-			s.mu.Lock()
-			body := append([]byte(nil), s.data[key].data...)
-			s.mu.Unlock()
-			if tc.replace == reflect.DeepEqual(body, tc.body) {
-				t.Fatalf("replace=%v body=%s", tc.replace, body)
+			c.keep("test:k", record, test.ttl)
+			time.Sleep(test.local - time.Millisecond)
+			if c.local.get("test:k") == nil {
+				t.Fatal(test, "gone early")
 			}
-		})
-	}
+			time.Sleep(time.Millisecond)
+			if c.local.get("test:k") != nil || len(c.LocalStats()) != 0 {
+				t.Fatal(test, "still local")
+			}
+		}
+	})
 }
 
-func TestDisabledCanceledWaitDoesNotWriteLater(t *testing.T) {
-	var gets atomic.Int32
-	rdb := fakeClient(t, func(context.Context, string, ...any) (any, error) { gets.Add(1); return nil, errors.New("unexpected") })
-	c := New(rdb, Disabled(true)).(*client)
-	defer c.Close()
-	start, release := make(chan struct{}), make(chan struct{})
-	ctx, cancel := context.WithCancel(context.Background())
-	result := make(chan error, 1)
-	dst := "initial"
-	go func() {
-		result <- c.GetObject(ctx, "key", &dst, time.Second, func() (any, error) { close(start); <-release; return "late", nil })
-	}()
-	<-start
-	cancel()
-	if !errors.Is(<-result, context.Canceled) {
-		t.Fatal("expected canceled")
-	}
-	dst = "caller"
-	close(release)
-	if dst != "caller" || gets.Load() != 0 {
-		t.Fatalf("dst=%q gets=%d", dst, gets.Load())
-	}
-}
-
-func TestEntryDeadlineBoundaries(t *testing.T) {
-	now := time.Unix(100, 0)
-	e := &entry{freshUntil: now, serveUntil: now.Add(time.Second)}
-	if !e.fresh(now.Add(-time.Nanosecond)) || e.fresh(now) || e.fresh(now.Add(time.Nanosecond)) {
-		t.Fatal("fresh boundary")
-	}
-	if !e.usable(now) || e.usable(now.Add(time.Second)) {
-		t.Fatal("serve boundary")
-	}
-	e.serveUntil = now
-	if e.usable(now) {
-		t.Fatal("equal deadline must expire")
-	}
-}
-func TestDecodeDeadlineAndZeroTTL(t *testing.T) {
-	now := time.Now()
-	target := reflect.TypeFor[string]()
-	raw := []byte(fmt.Sprintf(`{"value":"v","fresh_until":%d}`, now.Add(time.Minute).UnixMilli()))
-	e, err := decodeEntry(raw, 1000, now, target)
+func TestLocalSize(t *testing.T) {
+	record, err := encode("v", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !e.serveUntil.Equal(now.Add(time.Second)) || e.freshUntil.After(e.serveUntil) {
-		t.Fatalf("fresh=%v serve=%v", e.freshUntil, e.serveUntil)
+	key := func(i int) string { return fmt.Sprintf("p:%03d", i) } // all cost the same
+	one := cost(key(0), record)
+	later := time.Now().Add(time.Hour)
+	l := newLocal(3 * one)
+	for i := range 3 {
+		l.set(key(i), record, later)
 	}
-	zero := []byte(`{"value":"v","fresh_until":0}`)
-	e, err = decodeEntry(zero, -1, now, target)
-	if err != nil || !e.freshUntil.Equal(now.Add(time.Minute)) || !e.serveUntil.Equal(e.freshUntil) {
-		t.Fatalf("zero=%+v err=%v", e, err)
-	}
-}
-func TestOversizedReplacementRemovesOldEntry(t *testing.T) {
-	l := newLocal()
-	l.set("same", &entry{value: "old", size: 1})
-	l.set("other", &entry{value: "keep", size: 1})
-	l.set("same", &entry{value: "huge", size: localBudget + 1})
-	if l.get("same") != nil || l.get("other") == nil {
-		t.Fatal("oversized replacement retained old or evicted another key")
-	}
-}
-
-func TestOneClientMultipleTypesAndTenants(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	ctx := context.Background()
-	var first string
-	var second int
-	if err := c.GetObject(ctx, "tenant-a:profile", &first, time.Minute, func() (any, error) { return "Ada", nil }); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.GetObject(ctx, "tenant-b:balance", &second, time.Minute, func() (any, error) { return 42, nil }); err != nil {
-		t.Fatal(err)
-	}
-	waitFill(c, "tenant-a:profile")
-	waitFill(c, "tenant-b:balance")
-	if first != "Ada" || second != 42 {
-		t.Fatalf("first=%q second=%d", first, second)
-	}
-}
-func TestSnapshotDoesNotRetainLoaderObject(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	source := &sample{Name: "first", Values: map[string][]int{"x": {1}}}
-	var first sample
-	if err := c.GetObject(context.Background(), "k", &first, time.Minute, func() (any, error) { return source, nil }); err != nil {
-		t.Fatal(err)
-	}
-	waitFill(c, "k")
-	source.Values["x"][0] = 9
-	var again sample
-	if err := c.GetObject(context.Background(), "k", &again, time.Minute, func() (any, error) { return nil, errors.New("unexpected") }); err != nil {
-		t.Fatal(err)
-	}
-	if again.Values["x"][0] != 1 {
-		t.Fatal("cache retained source object")
-	}
-}
-func TestTypeMismatchDoesNotMutateDestinationOrStore(t *testing.T) {
-	c, s := newTestClient(t)
-	defer c.Close()
-	dst := 42
-	err := c.GetObject(context.Background(), "k", &dst, time.Minute, func() (any, error) { return "wrong", nil })
-	if err == nil || dst != 42 {
-		t.Fatalf("dst=%d err=%v", dst, err)
-	}
-	waitFill(c, "k")
-	s.mu.Lock()
-	_, ok := s.data[c.namespacedKey("k")]
-	s.mu.Unlock()
-	if ok {
-		t.Fatal("invalid value was stored")
-	}
-}
-
-func TestMixedPoliciesDefaultFirst(t *testing.T) {
-	c, s := newTestClient(t)
-	defer c.Close()
-	key := c.namespacedKey("mixed-default")
-	s.data[key] = fakeValue{data: []byte(fmt.Sprintf(`{"value":"old","fresh_until":%d}`, time.Now().Add(-time.Second).UnixMilli())), expires: time.Now().Add(time.Minute)}
-	started, release := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
-	loader := func() (any, error) { calls.Add(1); close(started); <-release; return "new", nil }
-	var stale string
-	if err := c.GetObject(context.Background(), "mixed-default", &stale, time.Minute, loader); err != nil || stale != "old" {
-		t.Fatalf("stale=%q err=%v", stale, err)
-	}
-	<-started
-	strict := make(chan string, 1)
-	failure := make(chan error, 1)
-	waitCtx := &signalingContext{Context: context.Background(), entered: make(chan struct{})}
-	go func() {
-		var value string
-		err := c.GetObject(waitCtx, "mixed-default", &value, time.Minute, loader, AllowStale(false))
-		strict <- value
-		failure <- err
-	}()
-	<-waitCtx.entered
-	close(release)
-	fresh := <-strict
-	if err := <-failure; err != nil || fresh != "new" || calls.Load() != 1 {
-		t.Fatalf("fresh=%q calls=%d err=%v", fresh, calls.Load(), err)
-	}
-}
-
-type signalingContext struct {
-	context.Context
-	entered chan struct{}
-	once    sync.Once
-}
-
-func (c *signalingContext) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.entered) })
-	return c.Context.Done()
-}
-
-func TestRedisFailureAndWriteFailureRemainAvailable(t *testing.T) {
-	t.Run("read-failure", func(t *testing.T) {
-		c, s := newTestClient(t)
-		defer c.Close()
-		s.fail = true
-		var reports atomic.Int32
-		c.options.onError = func(context.Context, error) { reports.Add(1) }
-		var dst string
-		if err := c.GetObject(context.Background(), "k", &dst, time.Minute, func() (any, error) { return "value", nil }); err != nil || dst != "value" {
-			t.Fatal(dst, err)
+	l.get(key(1))
+	// Many rounds: map order alone spares the entry in use only by chance.
+	for i := 3; i < 103; i++ {
+		l.set(key(i), record, later)
+		if l.bytes != 3*one || len(l.items) != 3 {
+			t.Fatal(l.bytes, len(l.items))
 		}
-		waitFill(c, "k")
-		s.mu.Lock()
-		calls := s.calls
-		s.mu.Unlock()
-		if calls != 1 || reports.Load() != 1 {
-			t.Fatalf("redis calls=%d reports=%d", calls, reports.Load())
-		}
-		if c.mem.get(c.namespacedKey("k")) == nil {
-			t.Fatal("successful source was not installed locally")
-		}
-	})
-	t.Run("write-failure", func(t *testing.T) {
-		c, s := newTestClient(t)
-		defer c.Close()
-		s.failSet = true
-		var reports atomic.Int32
-		c.options.onError = func(context.Context, error) { reports.Add(1) }
-		var dst string
-		if err := c.GetObject(context.Background(), "k", &dst, time.Minute, func() (any, error) { return "value", nil }); err != nil || dst != "value" {
-			t.Fatal(dst, err)
-		}
-		waitFill(c, "k")
-		if reports.Load() != 1 || c.mem.get(c.namespacedKey("k")) == nil {
-			t.Fatalf("reports=%d local=%v", reports.Load(), c.mem.get(c.namespacedKey("k")))
-		}
-	})
-}
-
-func TestOutageRepeatedFreshnessWindows(t *testing.T) {
-	c, s := newTestClient(t)
-	defer c.Close()
-	s.fail = true
-	var count atomic.Int32
-	load := func() (any, error) { return int(count.Add(1)), nil }
-	var value int
-	if err := c.GetObject(context.Background(), "outage", &value, time.Minute, load); err != nil {
-		t.Fatal(err)
+		l.get(key(1))
 	}
-	waitFill(c, "outage")
-	for range 3 {
-		e := c.mem.get(c.namespacedKey("outage"))
-		if e == nil {
-			t.Fatal("missing local entry")
-		}
-		e.freshUntil = time.Now().Add(-time.Second)
-		if err := c.GetObject(context.Background(), "outage", &value, time.Minute, load); err != nil {
-			t.Fatal(err)
-		}
-		waitFill(c, "outage")
-		for range 50 {
-			if err := c.GetObject(context.Background(), "outage", &value, time.Minute, load); err != nil {
-				t.Fatal(err)
-			}
-		}
+	if l.get(key(1)) == nil {
+		t.Fatal("evicted the entry in use")
 	}
-	if count.Load() != 4 {
-		t.Fatalf("source calls=%d, want one initial plus three refreshes", count.Load())
+	if entries := l.entries("p:"); len(entries) != 3 || entries[0].Bytes != one || len(entries[0].Key) != 3 {
+		t.Fatal(entries)
 	}
-}
-func TestLoaderPanicEndsFlightAndNextReadRecovers(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	var dst string
-	err := c.GetObject(context.Background(), "k", &dst, time.Minute, func() (any, error) { panic("broken") })
-	if err == nil {
-		t.Fatal("panic should become an error")
+	l.set(key(1), make([]byte, 3*one), later)
+	if l.get(key(1)) != nil || l.bytes != 2*one {
+		t.Fatal("kept an entry above the limit", l.bytes)
 	}
-	waitFill(c, "k")
-	err = c.GetObject(context.Background(), "k", &dst, time.Minute, func() (any, error) { return "recovered", nil })
-	if err != nil || dst != "recovered" {
-		t.Fatalf("dst=%q err=%v", dst, err)
-	}
-}
-
-type customValue struct{ Value string }
-
-func (v *customValue) DeepCopy() any { return &customValue{Value: v.Value} }
-func TestCustomCopyAndEncodingFailure(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	source := &customValue{Value: "original"}
-	var dst customValue
-	if err := c.GetObject(context.Background(), "custom", &dst, time.Minute, func() (any, error) { return source, nil }); err != nil {
-		t.Fatal(err)
-	}
-	waitFill(c, "custom")
-	source.Value = "mutated"
-	var hit customValue
-	if err := c.GetObject(context.Background(), "custom", &hit, time.Minute, func() (any, error) { return nil, errors.New("unexpected") }); err != nil || hit.Value != "original" {
-		t.Fatalf("hit=%+v err=%v", hit, err)
-	}
-	var target struct{ Function func() }
-	target.Function = func() {}
-	err := c.GetObject(context.Background(), "bad", &target, time.Minute, func() (any, error) { return struct{ Function func() }{Function: func() {}}, nil })
-	if err == nil || target.Function == nil {
-		t.Fatal("encoding failure modified target or succeeded")
-	}
-}
-
-func TestLocalStaleRefreshesFromFreshRedis(t *testing.T) {
-	c, s := newTestClient(t)
-	defer c.Close()
-	key := c.namespacedKey("item")
-	c.mem.set(key, &entry{value: "old", size: 3, freshUntil: time.Now().Add(-time.Second), serveUntil: time.Now().Add(time.Minute)})
-	s.data[key] = fakeValue{data: []byte(fmt.Sprintf(`{"value":"new","fresh_until":%d}`, time.Now().Add(time.Minute).UnixMilli())), expires: time.Now().Add(4 * time.Minute)}
-	var calls atomic.Int32
-	load := func() (any, error) { calls.Add(1); return "unexpected", nil }
-	var value string
-	if err := c.GetObject(context.Background(), "item", &value, time.Minute, load); err != nil {
-		t.Fatal(err)
-	}
-	waitFill(c, "item")
-	if err := c.GetObject(context.Background(), "item", &value, time.Minute, load); err != nil || value != "new" || calls.Load() != 0 {
-		t.Fatalf("value=%q calls=%d err=%v", value, calls.Load(), err)
-	}
-}
-func TestZeroTTLRechecksRedisAndFactorOne(t *testing.T) {
-	c, s := newTestClient(t)
-	defer c.Close()
-	var loads atomic.Int32
-	load := func() (any, error) { loads.Add(1); return "value", nil }
-	var dst string
-	if err := c.GetObject(context.Background(), "permanent", &dst, 0, load); err != nil {
-		t.Fatal(err)
-	}
-	waitFill(c, "permanent")
-	e := c.mem.get(c.namespacedKey("permanent"))
-	e.freshUntil = time.Now().Add(-time.Second)
-	e.serveUntil = e.freshUntil
-	s.mu.Lock()
-	before := s.reads
-	s.mu.Unlock()
-	if err := c.GetObject(context.Background(), "permanent", &dst, 0, load); err != nil {
-		t.Fatal(err)
-	}
-	s.mu.Lock()
-	after := s.reads
-	s.mu.Unlock()
-	if after != before+1 || loads.Load() != 1 {
-		t.Fatalf("redis reads=%d source calls=%d", after-before, loads.Load())
-	}
-	c.options.redisTTLFactor = 1
-	if err := c.GetObject(context.Background(), "factor-one", &dst, time.Minute, load); err != nil {
-		t.Fatal(err)
-	}
-	waitFill(c, "factor-one")
-	e = c.mem.get(c.namespacedKey("factor-one"))
-	if e.freshUntil.After(e.serveUntil) || e.serveUntil.Sub(e.freshUntil) > time.Millisecond {
-		t.Fatalf("fresh=%v serve=%v", e.freshUntil, e.serveUntil)
-	}
-}
-
-func TestDeleteFailurePreservesResultBoundary(t *testing.T) {
-	for _, publishFailure := range []bool{false, true} {
-		t.Run(fmt.Sprintf("publish=%v", publishFailure), func(t *testing.T) {
-			c, s := newTestClient(t)
-			defer c.Close()
-			key := c.namespacedKey("k")
-			s.data[key] = fakeValue{data: []byte("old")}
-			c.mem.set(key, &entry{value: "old", size: 3})
-			s.fail = !publishFailure
-			s.failPublish = publishFailure
-			ctx := context.WithValue(context.Background(), struct{}{}, "request")
-			var reports int
-			c.options.onError = func(got context.Context, err error) {
-				if got != ctx || err == nil {
-					t.Errorf("wrong callback: %v %v", got, err)
-				}
-				reports++
-			}
-			if err := c.Delete(ctx, "k"); err == nil {
-				t.Fatal("expected error")
-			}
-			if (reports == 1) != publishFailure {
-				t.Fatalf("reports=%d", reports)
-			}
-			if c.mem.get(key) != nil {
-				t.Fatal("local value remained")
-			}
-			s.mu.Lock()
-			_, exists := s.data[key]
-			s.mu.Unlock()
-			if exists == publishFailure {
-				t.Fatalf("publishFailure=%v sharedExists=%v", publishFailure, exists)
-			}
-		})
-	}
-}
-func TestCloseWhileConnectionAcquisitionBlocked(t *testing.T) {
-	c, s := newTestClient(t)
-	entered, release := make(chan struct{}), make(chan struct{})
-	c.rdb = fakeClient(t, func(ctx context.Context, cmd string, args ...any) (any, error) {
-		close(entered)
-		<-release
-		return fakeConn{s}.DoContext(ctx, cmd, args...)
-	})
-	result := make(chan error, 1)
-	go func() {
-		var dst string
-		result <- c.GetObject(context.Background(), "k", &dst, time.Minute, func() (any, error) { t.Error("loader started after close"); return "late", nil })
-	}()
-	<-entered
-	c.mu.Lock()
-	work := c.loads[c.namespacedKey("k")]
-	c.mu.Unlock()
-	c.Close()
-	if !errors.Is(<-result, errClosed) {
-		t.Fatal("waiter did not close")
-	}
-	close(release)
-	<-work.done
-	s.mu.Lock()
-	calls := s.calls
-	s.mu.Unlock()
-	if calls != 0 {
-		t.Fatalf("redis calls after close: %d", calls)
-	}
-}
-
-func TestConcurrentWaitersHaveIndependentSnapshots(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	started, release := make(chan struct{}), make(chan struct{})
-	source := &sample{Name: "original", Values: map[string][]int{"n": {1}}}
-	var calls atomic.Int32
-	load := func() (any, error) { calls.Add(1); close(started); <-release; return source, nil }
-	results := make(chan *sample, 2)
-	errs := make(chan error, 2)
-	run := func(ctx context.Context) {
-		var dst *sample
-		err := c.GetObject(ctx, "k", &dst, time.Minute, load)
-		results <- dst
-		errs <- err
-	}
-	go run(context.Background())
-	<-started
-	ctx := &signalingContext{Context: context.Background(), entered: make(chan struct{})}
-	go run(ctx)
-	<-ctx.entered
-	close(release)
-	first, second := <-results, <-results
-	for range 2 {
-		if err := <-errs; err != nil {
-			t.Fatal(err)
-		}
-	}
-	first.Values["n"][0] = 7
-	if first == second || second.Values["n"][0] != 1 || calls.Load() != 1 {
-		t.Fatalf("first=%p second=%p value=%v calls=%d", first, second, second.Values, calls.Load())
-	}
-	waitFill(c, "k")
-	source.Values["n"][0] = 8
-	var hit sample
-	if err := c.GetObject(context.Background(), "k", &hit, time.Minute, load); err != nil || hit.Values["n"][0] != 1 {
-		t.Fatalf("hit=%+v err=%v", hit, err)
-	}
-}
-
-type cyclicValue struct{ Next *cyclicValue }
-
-func TestCyclicSourceReturnsEncodingError(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	source := &cyclicValue{}
-	source.Next = source
-	original := &cyclicValue{}
-	dst := original
-	err := c.GetObject(context.Background(), "cycle", &dst, time.Minute, func() (any, error) { return source, nil })
-	if err == nil || dst != original {
-		t.Fatalf("error=%v dst changed=%v", err, dst != original)
-	}
-}
-
-func TestFillMarkerLongLoadAndExpiry(t *testing.T) {
-	for _, expired := range []bool{false, true} {
-		t.Run(fmt.Sprintf("expired=%v", expired), func(t *testing.T) {
-			c, s := newTestClient(t)
-			defer c.Close()
-			started, release := make(chan struct{}), make(chan struct{})
-			result := make(chan error, 1)
-			go func() {
-				var dst string
-				result <- c.GetObject(context.Background(), "slow", &dst, time.Hour, func() (any, error) { close(started); <-release; return "value", nil })
-			}()
-			<-started
-			c.mu.Lock()
-			work := c.loads[c.namespacedKey("slow")]
-			c.mu.Unlock()
-			marker := markerKey(c.namespacedKey("slow"))
-			s.mu.Lock()
-			v, ok := s.data[marker]
-			if !ok || time.Until(v.expires) < 59*time.Minute {
-				s.mu.Unlock()
-				close(release)
-				t.Fatal("marker does not permit long loads")
-			}
-			if expired {
-				v.expires = time.Now().Add(-time.Second)
-			} else {
-				v.expires = v.expires.Add(-45 * time.Second)
-			}
-			s.data[marker] = v
-			s.mu.Unlock()
-			close(release)
-			if err := <-result; err != nil {
-				t.Fatal(err)
-			}
-			<-work.done
-			s.mu.Lock()
-			_, stored := s.data[c.namespacedKey("slow")]
-			s.mu.Unlock()
-			local := c.mem.get(c.namespacedKey("slow")) != nil
-			if stored == expired || local == expired {
-				t.Fatalf("expired=%v shared=%v local=%v", expired, stored, local)
-			}
-		})
-	}
-}
-
-func TestLocalLRUCapacityAndReload(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	now := time.Now().Add(time.Hour)
-	put := func(k string) {
-		c.mem.set(c.namespacedKey(k), &entry{value: k, size: localBudget/2 - 100, freshUntil: now, serveUntil: now})
-	}
-	put("a")
-	put("b")
-	if c.mem.get(c.namespacedKey("a")) == nil {
-		t.Fatal("a absent")
-	}
-	put("c")
-	if c.mem.get(c.namespacedKey("b")) != nil || c.mem.get(c.namespacedKey("a")) == nil || c.mem.get(c.namespacedKey("c")) == nil {
-		t.Fatal("wrong eviction")
-	}
-	var count atomic.Int32
-	var got string
-	if err := c.GetObject(context.Background(), "b", &got, time.Minute, func() (any, error) { count.Add(1); return "reloaded", nil }); err != nil || got != "reloaded" || count.Load() != 1 {
-		t.Fatalf("got=%q loads=%d err=%v", got, count.Load(), err)
-	}
-	waitFill(c, "b")
-	if err := c.GetObject(context.Background(), "b", &got, time.Minute, func() (any, error) { count.Add(1); return "unexpected", nil }); err != nil || count.Load() != 1 {
-		t.Fatalf("second loads=%d err=%v", count.Load(), err)
-	}
-}
-
-func TestFirstWaiterCancellationKeepsSharedLoad(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	started, release := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
-	load := func() (any, error) { calls.Add(1); close(started); <-release; return "value", nil }
-	ctx, cancel := context.WithCancel(context.Background())
-	first := make(chan error, 1)
-	go func() { var dst string; first <- c.GetObject(ctx, "key", &dst, time.Minute, load) }()
-	<-started
-	waitCtx := &signalingContext{Context: context.Background(), entered: make(chan struct{})}
-	second := make(chan error, 1)
-	var dst string
-	go func() { second <- c.GetObject(waitCtx, "key", &dst, time.Minute, load) }()
-	<-waitCtx.entered
-	cancel()
-	if err := <-first; !errors.Is(err, context.Canceled) {
-		t.Fatal(err)
-	}
-	close(release)
-	if err := <-second; err != nil || dst != "value" || calls.Load() != 1 {
-		t.Fatalf("value=%q calls=%d err=%v", dst, calls.Load(), err)
-	}
-}
-
-func TestCompletedFailedLoadIsNotReused(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	old := &load{ready: make(chan struct{}), staleReady: make(chan struct{}), done: make(chan struct{})}
-	old.publish(nil, errors.New("previous failure"))
-	c.mu.Lock()
-	c.loads[c.namespacedKey("k")] = old
-	c.mu.Unlock()
-	var got string
-	var calls atomic.Int32
-	err := c.GetObject(context.Background(), "k", &got, time.Minute, func() (any, error) { calls.Add(1); return "recovered", nil })
-	if err != nil || got != "recovered" || calls.Load() != 1 {
-		t.Fatalf("value=%q calls=%d err=%v", got, calls.Load(), err)
-	}
-	waitFill(c, "k")
-}
-
-func TestMetricsReflectActualCacheOperations(t *testing.T) {
-	c, s := newTestClient(t)
-	defer c.Close()
-	var mu sync.Mutex
-	counts := map[string]int{}
-	c.metric.onMetric = func(key, object, metric string, _ int, _ time.Duration) {
-		mu.Lock()
-		defer mu.Unlock()
-		if key != "kind#key" || object != "kind" {
-			t.Errorf("key=%q object=%q", key, object)
-		}
-		counts[metric]++
-	}
-	var dst string
-	loader := func() (any, error) { return "value", nil }
-	if err := c.GetObject(context.Background(), "kind#key", &dst, time.Minute, loader); err != nil {
-		t.Fatal(err)
-	}
-	waitFill(c, "kind#key")
-	if err := c.GetObject(context.Background(), "kind#key", &dst, time.Minute, loader); err != nil {
-		t.Fatal(err)
-	}
-	key := c.namespacedKey("kind#key")
-	w := &load{}
-	c.mu.Lock()
-	c.loads[key] = w
-	c.mu.Unlock()
-	c.install(key, w, &entry{value: "large", size: localBudget + 1})
-	c.mu.Lock()
-	delete(c.loads, key)
-	c.mu.Unlock()
-	s.mu.Lock()
-	s.data[markerKey(key)] = fakeValue{data: []byte("other")}
-	s.mu.Unlock()
-	if accepted, err := c.fillRedis(key, "ours", []byte("x"), time.Now().Add(time.Minute), time.Now().Add(time.Minute)); err != nil || accepted {
-		t.Fatalf("accepted=%v err=%v", accepted, err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	for metric, want := range map[string]int{MetricTypeGetMemMiss: 1, MetricTypeGetRedisMiss: 1, MetricTypeLoad: 1, MetricTypeSetMem: 1, MetricTypeSetRedis: 1, MetricTypeGetMemHit: 1} {
-		if counts[metric] != want {
-			t.Errorf("%s=%d want=%d", metric, counts[metric], want)
-		}
-	}
-}
-
-func TestAllowStalePerReadOverridesClient(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		client, read bool
-	}{{"strict-read", true, false}, {"stale-read", false, true}} {
-		t.Run(tc.name, func(t *testing.T) {
-			c, _ := newTestClient(t)
-			defer c.Close()
-			c.options.allowStale = tc.client
-			c.mem.set(c.namespacedKey("key"), &entry{value: "stale", size: 5, freshUntil: time.Now().Add(-time.Minute), serveUntil: time.Now().Add(time.Minute)})
-			started, release := make(chan struct{}), make(chan struct{})
-			result := make(chan string, 1)
-			go func() {
-				var value string
-				err := c.GetObject(context.Background(), "key", &value, time.Minute, func() (any, error) { close(started); <-release; return "fresh", nil }, AllowStale(tc.read))
-				if err != nil {
-					result <- "error: " + err.Error()
-					return
-				}
-				result <- value
-			}()
-			<-started
-			if tc.read {
-				if got := <-result; got != "stale" {
-					t.Fatalf("got %q", got)
-				}
-				close(release)
-			} else {
-				select {
-				case got := <-result:
-					t.Fatalf("strict returned early: %q", got)
-				default:
-				}
-				close(release)
-				if got := <-result; got != "fresh" {
-					t.Fatalf("got %q", got)
-				}
-			}
-			waitFill(c, "key")
-		})
-	}
-}
-
-func TestNilSurvivesDestinationShapeChanges(t *testing.T) {
-	t.Run("struct", func(t *testing.T) {
-		testNilShape(t, func() *sample { return &sample{Name: "previous"} }, func(v *sample) bool { return v.Name == "" })
-	})
-	t.Run("protobuf", func(t *testing.T) {
-		testNilShape(t, func() *structpb.Value { return structpb.NewStringValue("previous") }, func(v *structpb.Value) bool { return v.Kind == nil })
-	})
-}
-
-func testNilShape[T any](t *testing.T, seed func() *T, zero func(*T) bool) {
-	t.Helper()
-	writer, store := newTestClient(t)
-	defer writer.Close()
-	var source *T
-	var initial *T
-	if err := writer.GetObject(context.Background(), "shape", &initial, time.Minute, func() (any, error) { return source, nil }); err != nil {
-		t.Fatal(err)
-	}
-	waitFill(writer, "shape")
-	reader, _ := newTestClient(t)
-	defer reader.Close()
-	reader.rdb = fakeClient(t, fakeConn{store}.DoContext)
-	var loads atomic.Int32
-	unexpected := func() (any, error) { loads.Add(1); return seed(), nil }
-	store.mu.Lock()
-	readsBefore := store.reads
-	store.mu.Unlock()
-	value := seed()
-	if err := reader.GetObject(context.Background(), "shape", value, time.Minute, unexpected); err != nil {
-		t.Fatal(err)
-	}
-	if !zero(value) {
-		t.Fatalf("value destination not reset: %+v", value)
-	}
-	waitFill(reader, "shape")
-	store.mu.Lock()
-	reads := store.reads
-	store.mu.Unlock()
-	pointer := seed()
-	if err := reader.GetObject(context.Background(), "shape", &pointer, time.Minute, unexpected); err != nil {
-		t.Fatal(err)
-	}
-	store.mu.Lock()
-	readsAfter := store.reads
-	store.mu.Unlock()
-	if pointer != nil || loads.Load() != 0 || reads != readsBefore+1 || readsAfter != reads {
-		t.Fatalf("pointer=%v loads=%d redis reads=%d->%d->%d", pointer, loads.Load(), readsBefore, reads, readsAfter)
-	}
-}
-
-func TestCachedTypeMismatchPreservesDestination(t *testing.T) {
-	c, _ := newTestClient(t)
-	defer c.Close()
-	c.mem.set(c.namespacedKey("key"), &entry{value: "wrong type", freshUntil: time.Now().Add(time.Minute)})
-	dst := sample{Name: "unchanged"}
-	var loaded atomic.Bool
-	err := c.GetObject(context.Background(), "key", &dst, time.Minute, func() (any, error) {
-		loaded.Store(true)
-		return sample{Name: "loaded"}, nil
-	})
-	if err == nil || dst.Name != "unchanged" || loaded.Load() {
-		t.Fatalf("err=%v dst=%+v loaded=%t", err, dst, loaded.Load())
-	}
-}
-
-func TestEncodeRecordRoundTrip(t *testing.T) {
-	value := map[string][]string{"special": {"<&\u2028>"}, "empty": {}}
-	until := time.UnixMilli(1700000000123)
-	body, err := encodeRecord(value, until)
-	if err != nil {
-		t.Fatal(err)
-	}
-	entry, err := decodeEntry(body, int64(time.Hour/time.Millisecond), until.Add(-time.Minute), reflect.TypeOf(value))
-	if err != nil || !reflect.DeepEqual(entry.value, value) || !entry.freshUntil.Equal(until) {
-		t.Fatalf("entry=%+v err=%v", entry, err)
-	}
-}
-
-func TestDeleteSeparateBudgetsAndCallerDeadline(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		deadline time.Duration
-		wantErr  bool
-	}{
-		{"separate", 0, false}, {"caller_deadline", 110 * time.Millisecond, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c, _ := newTestClient(t)
-			defer c.Close()
-			var calls atomic.Int32
-			c.rdb = fakeClient(t, func(ctx context.Context, cmd string, args ...any) (any, error) {
-				if cmd == "PING" {
-					return "PONG", nil
-				}
-				calls.Add(1)
-				timer := time.NewTimer(70 * time.Millisecond)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-					return int64(1), nil
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
-			})
-			ctx := context.Background()
-			if tc.deadline > 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
-				defer cancel()
-			}
-			err := c.Delete(ctx, "key")
-			if (err != nil) != tc.wantErr || calls.Load() != 2 {
-				t.Fatalf("err=%v calls=%d", err, calls.Load())
-			}
-		})
+	l.delete(key(102))
+	l.clear()
+	if l.bytes != 0 || len(l.items) != 0 {
+		t.Fatal(l.bytes)
 	}
 }

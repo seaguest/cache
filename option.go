@@ -1,92 +1,57 @@
 package cache
 
-import (
-	"context"
-	"time"
-)
+import "time"
 
 type options struct {
 	namespace      string
-	separator      string
-	cleanInterval  time.Duration
-	allowStale     bool
 	disabled       bool
 	redisTTLFactor int
-	metric         metrics
-	onError        func(ctx context.Context, err error)
-	debugLog       bool
+	loadTimeout    time.Duration
+	onRead         func(key string, source Source, stale bool)
+	onError        func(err error)
 }
 
-// Option configures a client. AllowStale may also be supplied per read.
+// Option configures a Cache.
 type Option func(*options)
 
 // Namespace sets the Redis key namespace.
 func Namespace(namespace string) Option {
-	return func(o *options) {
-		o.namespace = namespace
-	}
+	return func(o *options) { o.namespace = namespace }
 }
 
-// Separator sets the separator used for metric object types.
-func Separator(separator string) Option {
-	return func(o *options) {
-		o.separator = separator
-	}
-}
-
-// CleanInterval sets the expired local entry cleanup interval.
-func CleanInterval(cleanInterval time.Duration) Option {
-	return func(o *options) {
-		o.cleanInterval = cleanInterval
-	}
-}
-
-// Disabled bypasses cache reads while preserving Delete.
+// Disabled calls the loader on every Get and stores nothing. Delete still works.
 func Disabled(disabled bool) Option {
-	return func(o *options) {
-		o.disabled = disabled
-	}
+	return func(o *options) { o.disabled = disabled }
 }
 
 // RedisTTLFactor sets shared retention as a multiple of the freshness TTL.
 func RedisTTLFactor(redisTTLFactor int) Option {
-	return func(o *options) {
-		o.redisTTLFactor = redisTTLFactor
-	}
+	return func(o *options) { o.redisTTLFactor = redisTTLFactor }
 }
 
-// OnMetric registers a metric callback.
-func OnMetric(onMetric func(key, objectType string, metricType string, count int, elapsedTime time.Duration)) Option {
-	return func(o *options) {
-		o.metric = metrics{
-			onMetric: onMetric,
-		}
-	}
+// LoadTimeout bounds each loader call. The default is 10 seconds.
+func LoadTimeout(timeout time.Duration) Option {
+	return func(o *options) { o.loadTimeout = timeout }
 }
 
-// OnError registers a background and infrastructure error callback.
-func OnError(onError func(ctx context.Context, err error)) Option {
-	return func(o *options) {
-		o.onError = onError
-	}
+// OnRead registers a callback for each successful Get.
+func OnRead(onRead func(key string, source Source, stale bool)) Option {
+	return func(o *options) { o.onRead = onRead }
 }
 
-// AllowStale controls whether a read may return a usable stale value.
-func AllowStale(allow bool) Option {
-	return func(o *options) { o.allowStale = allow }
+// OnError registers a callback for Redis, record and load errors. Each failed
+// load is reported once and also returned to the callers that wait for it.
+func OnError(onError func(err error)) Option {
+	return func(o *options) { o.onError = onError }
 }
 
-// DebugLog enables debug events without logging keys or values.
-func DebugLog(debugLog bool) Option {
-	return func(o *options) {
-		o.debugLog = debugLog
-	}
-}
+type getOptions struct{ allowStale bool }
 
-func newOptions(opts ...Option) options {
-	opt := options{allowStale: true}
-	for _, o := range opts {
-		o(&opt)
-	}
-	return opt
+// GetOption configures one Get.
+type GetOption func(*getOptions)
+
+// AllowStale controls whether a read may return a usable stale value. The
+// default is true.
+func AllowStale(allow bool) GetOption {
+	return func(o *getOptions) { o.allowStale = allow }
 }

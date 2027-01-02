@@ -1,100 +1,91 @@
 # cache
 
-A Go read-through cache with bounded process-local storage and a shared Redis tier. Go 1.27 or newer is required. Each `GetObject` call supplies its loader.
+A typed Go read-through cache in Redis with stale-while-refresh. Each `Get` supplies its loader, and the loader's result type is the type returned. Values are also kept in process memory, and `Delete` drops them in every process through Redis Pub/Sub. Go 1.27 or newer is required.
 
-```go
-// rdb is an application-owned *redis.Client.
-c := cache.New(rdb)
-defer c.Close()
-
-key := productKey(shopID, productID)
-var product Product
-err := c.GetObject(ctx, key, &product, 5*time.Minute, func() (any, error) {
-    loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-    defer cancel()
-    return products.Find(loadCtx, shopID, productID)
-})
-```
-
-After the source transaction commits, invalidate the cached value.
-
-```go
-err := c.Delete(ctx, key)
-```
-
-The application defines `productKey` and `products.Find`. Include tenant, resource and schema version in each key. A key must identify one format, one result and interchangeable loaders. Change the key version for an incompatible schema.
-
-A loader can run after its initiating request returns. Give it an independent timeout as shown above and avoid capturing a transaction or mutable object whose lifetime may end. Loaders should be read-only and tolerate duplicate calls across processes.
-
-## Connection pool
+## Client
 
 ```go
 rdb := redis.NewClient(&redis.Options{
     Addr: "127.0.0.1:6379",
     ContextTimeoutEnabled: true,
-    DialTimeout: 100 * time.Millisecond,
-    DialerRetries: 1,
-    PoolTimeout: 100 * time.Millisecond,
-    MaxRetries: -1, // disable retries for predictable fallback
+    DialTimeout:           100 * time.Millisecond,
+    DialerRetries:         1,
+    ReadTimeout:           100 * time.Millisecond,
+    WriteTimeout:          100 * time.Millisecond,
+    PoolTimeout:           100 * time.Millisecond,
+    MaxRetries:            -1,
 })
 defer rdb.Close()
-c := cache.New(rdb)
+
+c := cache.New(rdb, 64<<20) // local tier of about 64 MiB
 defer c.Close()
 ```
 
-The application controls connection pool sizing and dial behavior.
+The library sets no Redis timeouts of its own. Choose them here; the go-redis defaults are seconds and include retries.
 
-## Read behavior
+The second argument of `New` bounds the local tier by the size of its keys and encoded values plus a fixed cost per entry; an entry above the bound is not stored, and 0 keeps nothing. When the tier is full, entries not read recently go first. A value that was fresh when it was loaded or read is kept locally until the end of its stale window and at most for one minute; once stale, it is returned from memory while it is refreshed. A value that is already stale when read from Redis is returned but not kept locally. `LocalStats` lists the entries. `Close` ends the subscription to invalidations; close the cache before the client.
+
+## Use
+
+```go
+key := productKey(shopID, productID)
+product, err := c.Get(ctx, key, 5*time.Minute, func(ctx context.Context) (*Product, error) {
+    return products.Find(ctx, shopID, productID)
+})
+
+// After the source transaction commits:
+err = c.Delete(ctx, key)
+```
+
+Include tenant, resource and schema version in each key. A key must identify one type, one result and interchangeable loaders.
 
 | Situation | Behavior |
 | --- | --- |
-| Fresh local value | Return a copy without contacting Redis. |
-| Fresh Redis value | Copy it into local storage and return it. |
-| Usable stale value with default policy | Return stale data and refresh it in the background. |
-| Stale value with `AllowStale(false)` | Wait for a fresh value or a loader error. |
-| Miss | Read Redis, run the loader when needed and fill the cache. |
-| Redis failure | Report the error and use the loader. A successful load can populate local storage. |
+| Fresh value | Return it, from process memory or Redis. Each read decodes its own copy. |
+| Stale value | Return it and refresh in the background. |
+| Stale value with `AllowStale(false)` | Wait for the refresh. |
+| Miss | Run the loader and write Redis. |
+| Redis or record error | Report it and treat it as a miss. |
 
-Use `AllowStale(false)` on a client to wait for fresh values by default, or on one read to override the client setting.
+`AllowStale(false)` also skips the local tier.
 
-```go
-err := c.GetObject(ctx, key, &product, 5*time.Minute, loadProduct, cache.AllowStale(false))
-```
-
-Concurrent same-key reads within one client share a load. Each caller receives an independent value. Canceling a waiter does not cancel shared work or modify that caller's destination later. Pass a non-nil pointer as destination. Loader errors are not cached. Corrupt Redis records are reported and reloaded.
-
-The cache never closes the supplied client. With `ContextTimeoutEnabled` enabled, it uses the supplied client directly, preserving its hooks and shorter socket timeouts. Otherwise it uses a shared-pool timeout clone to limit each socket read and write to at most 100 ms; the clone retains hooks registered before `New`. Read and claim share a 100 ms context budget; enable `ContextTimeoutEnabled` to apply the remaining context deadline to socket I/O. Pool acquisition, dial timeout, retry count and retry backoff are controlled by the application client; default retries and dial behavior can exceed 100 ms. For predictable fallback, configure those values explicitly as above. Redis commands can be retried if the client enables retries; `Delete` can have succeeded even if its final result is an error.
+Concurrent callers of a key in one `Cache` share one load on a miss or a stale value. The loader's context keeps the values of the caller that started the load but not its cancellation, and ends after `LoadTimeout` (10 seconds by default). A canceled caller returns its `ctx.Err()` while the load continues. Callers get the value as soon as the loader returns; the write to Redis follows. Loader errors and panics are returned to the waiting callers, reported once to `OnError` and not cached. When a key turns stale, each process that reads it loads it once.
 
 ## Values and expiration
 
-Ordinary structs use JSON for Redis and `github.com/seaguest/deepcopy` for local snapshots. Protobuf messages use ProtoJSON and `proto.Clone`. Values must be serializable and support lossless copying. Types with private fields should implement `DeepCopy() any` for local copies. If those fields affect the cached value, they must also survive a JSON round trip. A successful `nil` result resets the destination to its zero value. A Protobuf explicit null remains distinct from a nil message. Non-nil empty collections remain empty.
+Values are stored as JSON, or as Protobuf when `T` is a pointer message. A Protobuf message struct used by value is not supported. Only what survives encoding is returned, from the first read on. `nil` is cached and returned as `nil`.
 
-TTL must be zero or a non-negative whole number of seconds whose retention calculation does not overflow. The load that writes an entry fixes its TTL. Changing TTL or read policy does not extend that entry. Redis retention is `RedisTTLFactor` times TTL, with a default factor of 4. Stale data is not returned after the retention deadline. Factor 1 disables the stale window. With zero TTL Redis retains the record indefinitely and L1 rechecks Redis after at most one minute.
+TTL must be zero or a non-negative whole number of seconds. A value is fresh for the TTL of the load that wrote it, and Redis keeps it for `RedisTTLFactor` times that TTL (default 4); until Redis removes it, it can be returned stale. With TTL 0 it stays fresh and has no expiry.
 
-## Failures and operations
+Other options: `Namespace`, `Disabled` (call the loader on every read and store nothing), `OnRead(key, source, stale)` and `OnError`. Without `OnError`, errors go to `slog`. `Delete` returns its error.
 
-Redis errors go to `OnError`, or to the default logger when no callback is supplied. L1 remains usable within its deadline during an outage. Pub/Sub is best effort. A disconnected instance may serve stale data within the allowed window. Subscription confirmation clears L1 and detaches earlier loads. This cache is unsuitable for authorization, quotas or other decisions requiring immediate revocation.
+## Limits
 
-Call `Delete` after the source update commits. A delete error can mean Redis deletion succeeded but publishing failed. Do not repeat the source transaction on that basis. `Disabled(true)` bypasses cache reads while `Delete` still invalidates shared data. `Close` stops cache-owned work without closing the application pool. A user loader that blocks indefinitely cannot be forcibly stopped.
+- `Delete` is visible to its own process when it returns. Another process may serve the deleted value until the message arrives, and for at most one minute if its connection is lost.
+- A load that began before `Delete` may write the old value back to Redis, for up to TTL times `RedisTTLFactor`, or with TTL 0 until the next `Delete`. A read that races with `Delete` may also keep the old value locally, for at most one minute.
+- One key has one type.
+- Do not use this cache for authorization, quotas or other decisions that need immediate revocation.
 
-Use Redis **6.2 or newer** with a standalone or Sentinel-managed primary. The required commands are `GET`, `PTTL`, `SET`, `DEL`, `EVAL`, `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE`, `PING` and `TIME`. Redis Cluster is not supported.
-
-`Separator` defaults to `#` and affects metric grouping only. `OnMetric` receives cache event names and durations. Keys passed to that callback are application-provided. Callbacks may run concurrently and should return promptly. `DebugLog(true)` enables debug events without logging complete keys or values.
+Redis Cluster is not supported.
 
 ## Tests
 
-`go test -count=1 ./...` and `go vet ./...` run without Redis. Integration tests require `redis-server` in `PATH`. They start and stop an isolated instance with a private Unix socket, a temporary data directory, port 0 and persistence disabled. They never connect to an existing server.
+`go test ./...` needs no server. `go test -tags=integration ./...` starts its own `redis-server` from `PATH` on a private Unix socket.
 
-```sh
-go test -tags=integration -race -count=1 ./...
-```
+## Upgrading from v1.2
 
-## Benchmarks
+v1.3.0 changes the API.
 
-`BenchmarkL1` measures cached reads of 1 KiB and 10 KiB nested Go and Protobuf values. `BenchmarkL1Parallel` measures concurrent strict reads with metrics enabled. `BenchmarkEncodeRecord` measures encoding nested Go values. The integration benchmarks also measure Redis hits, cold bursts, simulated failures and timeouts. They report Redis operations and source loads alongside timing and allocations.
+| v1.2 | v1.3.0 |
+| --- | --- |
+| `Cache` interface | `*cache.Cache` |
+| `New(GetConn(pool.Get), ...)` with redigo | `New(rdb, localMaxBytes, ...)` with a go-redis v9 `*redis.Client` |
+| `err := c.GetObject(ctx, key, &v, ttl, f)` | `v, err := c.Get(ctx, key, ttl, load)` |
+| `func() (any, error)` | `func(context.Context) (T, error)` |
+| `GetPolicy(GetPolicyReturnExpired)` | default |
+| `GetPolicy(GetPolicyReloadOnExpiry)` | `AllowStale(false)` on each read |
+| `OnMetric` | `OnRead` and `LocalStats` |
+| `OnError(func(ctx, err))`, required | `OnError(func(err))`, optional |
+| `Separator`, `CleanInterval`, `DebugLog` | removed |
 
-```sh
-go test -tags=integration -run '^$' -bench '^Benchmark(L1|L1Parallel|EncodeRecord|ColdBatch|Fault|Timeout|RedisHit)$' -benchmem -benchtime=200ms -count=5 ./...
-```
-
-These measurements do not establish production capacity. See [DESIGN.md](DESIGN.md) for failure and invalidation boundaries.
+The record format differs too, so give v1.2 and v1.3.0 processes different namespaces. A `Delete` on one side then does not invalidate the other.

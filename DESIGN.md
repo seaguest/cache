@@ -1,29 +1,33 @@
 # Design
 
-## Local storage and shared work
+The library is a typed read-through over one Redis key per value, with a small local tier and one Pub/Sub channel per namespace to invalidate it.
 
-Each client maintains a bounded LRU of private snapshots, per-key in-flight loads and a Redis invalidation subscription. A source value is copied before storage and each caller receives an independent copy. The L1 byte budget counts keys and encoded payload sizes. It does not measure the full Go heap overhead. Oversized entries bypass L1.
+## Record
 
-Each waiter can cancel independently. A default-policy waiter can receive a usable stale entry while strict waiters continue waiting for fresh data. A ready fresh result takes precedence and a usable stale result may mask a loader error. After returning, the cache does not access that caller's destination again. Shared work stays registered until its fill finishes. Closing detaches work and signals waiters, but cannot interrupt arbitrary user callbacks.
+8 bytes of big-endian fresh-until time in Unix milliseconds (0 = never stale), then the value: JSON, or Protobuf for a pointer message. A nil message is the single byte 0, which no message encodes to. Both tiers hold records and every read decodes its own value, so nothing decoded is shared. The time is the writer's clock, so hosts must be sufficiently synchronized.
 
-## Why fills use two scripts
+## Local tier
 
-Consider a data key that is empty in Redis.
+A map of records under one read-write lock; reads take the read lock only. A record stays until the end of its stale window, fresh-until plus `RedisTTLFactor - 1` TTLs, and at most for one minute, so that an expired value is served from memory while it is refreshed. An entry costs its key, its record and a measured fixed overhead. Over the limit, eviction walks the map in its iteration order, passes over each entry read since the last walk once, and drops the others until the new one fits.
 
-1. Client A claims a marker and reads an old value from the source. Its fill is delayed.
-2. Client B commits a source update and successfully deletes the cache key. The data key was already empty, so deleting the data key alone changes nothing.
-3. Client A finishes and tries to write the old value.
+## Invalidation
 
-A standalone `SET NX` does not connect the later write to the delete. The claim script creates or reads a shared marker and rechecks the data and its TTL atomically before the loader runs. Delete removes both the data and the marker, including when the data key is absent. The fill script writes only if the same marker remains. In this example, B removes the marker and A's late fill is rejected.
+`Delete` sends `DEL` and `PUBLISH` in one pipeline and then drops its own entry and flight. One goroutine ranges over go-redis's `PubSub.ChannelWithSubscriptions`: a message drops its key, and a subscription confirmation, which also follows a reconnect, clears the local tier because anything may have been missed. The library has no reconnect, ping or timeout of its own.
 
-Clients do not wait for a cross-process lock. They can load concurrently against the same marker. The first still-fresh result that reaches the fill script consumes the marker and writes. Later fills are rejected. The script also checks the freshness deadline before consuming the marker. Otherwise an old result delayed past freshness could take the marker from a newer load and prevent that newer result from being stored.
+The one minute bounds every missed invalidation, such as a silently lost connection or a read racing a `Delete`, and covers TTL 0. There is no other protection.
 
-This fence requires participating writers to use the protocol, Redis to retain acknowledged writes, and loaders to read committed source data after claiming the marker. A rejected shared fill does not install into L1. A locally detached load cannot install into L1 either.
+## Read and load
 
-## Deadlines and failures
+`Get` takes the record from the local tier, which `AllowStale(false)` skips, or else reads it from Redis in the caller. A fresh record is returned, and so is a stale one where allowed, after starting a flight that nothing waits for. Anything else, including a record that does not decode, joins the flight of the key and waits.
 
-The freshness deadline controls whether a value is fresh. A separate retention deadline limits stale serving. Redis reads include PTTL in one script and the local retention deadline is measured from request start, so network delay cannot extend it. Writes use an absolute `PXAT` deadline. Redis and application host clocks must be sufficiently synchronized.
+A flight is one load. The loaded record is kept locally and handed to the callers before it is written with `SET`. The flight lasts until the `SET` has ended, so no later caller loads again in between. A flight does not read Redis before it loads, so when a key turns stale each process that reads it loads it once, as in v1.2.2.
 
-A fresh L1 hit takes zero Redis round trips. A fresh Redis hit typically takes one. A cold load that fills Redis typically takes three, covering the read, marker claim and conditional fill. The loader is a separate source operation. Stale refreshes, errors, deletes and subscription traffic can add different work.
+A caller that read just before a flight ended finds none to join and may load once more.
 
-Redis failures are reported and bypass shared writes. A successful source load can still populate L1. Pub/Sub messages are hints rather than durable history. While disconnected, L1 remains available within its deadline. Each subscription confirmation clears L1 and revokes older local installation rights. Heartbeats keep idle subscriptions alive and receive failures trigger reconnection. The receiving goroutine owns connection closure.
+Round trips the caller waits for: a local hit, fresh or stale, 0; a Redis hit 1; a miss the `GET` and the loader. `Delete` takes 1.
+
+## Accepted races
+
+Nothing ties a write to the deletes before it: a load that read the source before an update can write the old value after the delete. It stays until its expiry, or with TTL 0 until the next `Delete`. Use a new key version where an old value must never return.
+
+Invalidation of other processes is asynchronous.

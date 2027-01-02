@@ -1,112 +1,114 @@
 package cache
 
 import (
-	"container/list"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const localBudget = 64 << 20
+// localLifetime is the longest a value is served locally before Redis is read
+// again. It bounds every missed invalidation.
+const localLifetime = time.Minute
 
-type entry struct {
-	value                  any
-	size                   int
-	freshUntil, serveUntil time.Time
+// itemOverhead is the heap cost of a local entry beyond its key and record,
+// measured between 1,000 and 300,000 entries: 76 to 118 bytes.
+const itemOverhead = 112
+
+// LocalEntry describes one local entry.
+type LocalEntry struct {
+	Key   string
+	Bytes int64 // cost against localMaxBytes
 }
 
-func (e *entry) fresh(now time.Time) bool  { return e.freshUntil.IsZero() || now.Before(e.freshUntil) }
-func (e *entry) usable(now time.Time) bool { return e.serveUntil.IsZero() || now.Before(e.serveUntil) }
-
-type localItem struct {
-	key   string
-	value *entry
-	cost  int
+type item struct {
+	record  []byte
+	expires time.Time
+	used    atomic.Bool // read since eviction last passed over it
 }
 
+// local is the process-local tier: records, bounded by their size.
 type local struct {
-	mu      sync.Mutex
-	entries map[string]*list.Element
-	order   list.List
-	used    int
+	mu              sync.RWMutex
+	items           map[string]*item
+	bytes, maxBytes int64
 }
 
-func newLocal() *local { return &local{entries: make(map[string]*list.Element)} }
-func (l *local) get(key string) *entry {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	el := l.entries[key]
-	if el == nil {
+func newLocal(maxBytes int64) *local {
+	return &local{maxBytes: maxBytes, items: map[string]*item{}}
+}
+
+func cost(key string, record []byte) int64 { return int64(len(key) + len(record) + itemOverhead) }
+
+func (l *local) get(key string) []byte {
+	l.mu.RLock()
+	it := l.items[key]
+	l.mu.RUnlock()
+	if it == nil || !time.Now().Before(it.expires) {
 		return nil
 	}
-	l.order.MoveToFront(el)
-	return el.Value.(*localItem).value
+	// Loading first keeps hot entries from being written on every read.
+	if !it.used.Load() {
+		it.used.Store(true)
+	}
+	return it.record
 }
 
-func (l *local) set(key string, e *entry) bool {
-	cost := len(key) + e.size
+// set keeps record until expires.
+func (l *local) set(key string, record []byte, expires time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if old := l.entries[key]; old != nil {
-		l.remove(old)
+	l.remove(key)
+	size := cost(key, record)
+	if size > l.maxBytes {
+		return
 	}
-	if cost > localBudget {
-		return false
+	// Map order is the eviction order. An entry read since the last pass gets
+	// another one.
+	for l.bytes+size > l.maxBytes {
+		for other, it := range l.items {
+			if l.bytes+size <= l.maxBytes {
+				break
+			}
+			if !it.used.Swap(false) {
+				l.remove(other)
+			}
+		}
 	}
-	el := l.order.PushFront(&localItem{key: key, value: e, cost: cost})
-	l.entries[key] = el
-	l.used += cost
-	for l.used > localBudget {
-		l.remove(l.order.Back())
-	}
-	return true
+	l.items[key] = &item{record: record, expires: expires}
+	l.bytes += size
 }
 
-func (l *local) remove(el *list.Element) {
-	it := el.Value.(*localItem)
-	delete(l.entries, it.key)
-	l.order.Remove(el)
-	l.used -= it.cost
+// remove requires l.mu.
+func (l *local) remove(key string) {
+	if it := l.items[key]; it != nil {
+		l.bytes -= cost(key, it.record)
+		delete(l.items, key)
+	}
 }
 
 func (l *local) delete(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if el := l.entries[key]; el != nil {
-		l.remove(el)
-	}
+	l.remove(key)
 }
 
 func (l *local) clear() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.entries = make(map[string]*list.Element)
-	l.order.Init()
-	l.used = 0
+	clear(l.items)
+	l.bytes = 0
 }
 
-type localStat struct{ count, bytes int }
-
-func (l *local) clean(now time.Time, prefix, separator string, collect bool) map[string]localStat {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var result map[string]localStat
-	if collect {
-		result = make(map[string]localStat)
-	}
-	for el := l.order.Back(); el != nil; {
-		previous := el.Prev()
-		item := el.Value.(*localItem)
-		if !item.value.usable(now) {
-			l.remove(el)
-		} else if collect {
-			kind, _, _ := strings.Cut(strings.TrimPrefix(item.key, prefix), separator)
-			stat := result[kind]
-			stat.count++
-			stat.bytes += item.value.size
-			result[kind] = stat
+// entries returns the unexpired entries, without prefix in their keys.
+func (l *local) entries(prefix string) []LocalEntry {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	now := time.Now()
+	var entries []LocalEntry
+	for key, it := range l.items {
+		if now.Before(it.expires) {
+			entries = append(entries, LocalEntry{Key: key[len(prefix):], Bytes: cost(key, it.record)})
 		}
-		el = previous
 	}
-	return result
+	return entries
 }

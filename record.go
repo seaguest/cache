@@ -1,112 +1,65 @@
 package cache
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"reflect"
 	"time"
 
-	"github.com/redis/go-redis/v9"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
-type record[T any] struct {
-	Value      T     `json:"value"`
-	FreshUntil int64 `json:"fresh_until"`
-	Nil        bool  `json:"nil,omitempty"`
+// A record is the time it stops being fresh, as 8 bytes of big-endian Unix
+// milliseconds (0 = never), followed by the value: JSON, or Protobuf when T is a
+// pointer message.
+const headerSize = 8
+
+// nilMessage is the payload of a nil Protobuf message. No message encodes to it,
+// because field number 0 is invalid; an empty message encodes to nothing.
+const nilMessage = "\x00"
+
+var protoMessage = reflect.TypeFor[proto.Message]()
+
+func isMessage(t reflect.Type) bool { return t.Kind() == reflect.Pointer && t.Implements(protoMessage) }
+
+func encode[T any](value T, ttl time.Duration) ([]byte, error) {
+	var freshUntil int64
+	if ttl > 0 {
+		freshUntil = time.Now().Add(ttl).UnixMilli()
+	}
+	record := binary.BigEndian.AppendUint64(nil, uint64(freshUntil))
+	if isMessage(reflect.TypeFor[T]()) {
+		message := any(value).(proto.Message)
+		if !message.ProtoReflect().IsValid() {
+			return append(record, nilMessage...), nil
+		}
+		return proto.MarshalOptions{}.MarshalAppend(record, message)
+	}
+	// Through the pointer, a MarshalJSON with a pointer receiver is used.
+	payload, err := json.Marshal(&value)
+	return append(record, payload...), err
 }
 
-func encodeRecord(value any, freshUntil time.Time) ([]byte, error) {
-	r := record[any]{Value: value, Nil: value == nil}
-	if !freshUntil.IsZero() {
-		r.FreshUntil = freshUntil.UnixMilli()
+func isStale(record []byte) (bool, error) {
+	if len(record) < headerSize {
+		return false, errors.New("invalid record")
 	}
-	if message, ok := value.(proto.Message); ok {
-		payload, err := protojson.Marshal(message)
-		if err != nil {
-			return nil, err
-		}
-		r.Value = json.RawMessage(payload)
-	}
-	return json.Marshal(r)
+	freshUntil := int64(binary.BigEndian.Uint64(record))
+	return freshUntil != 0 && time.Now().UnixMilli() >= freshUntil, nil
 }
 
-func normalizeValue(value any) any {
-	if value == nil {
-		return nil
-	}
-	v := reflect.ValueOf(value)
-	switch v.Kind() {
-	case reflect.Pointer, reflect.Map, reflect.Slice, reflect.Interface:
-		if v.IsNil() {
-			return nil
+// decode returns a new value on each call, so every caller owns its result.
+func decode[T any](record []byte) (value T, err error) {
+	payload := record[headerSize:]
+	if t := reflect.TypeFor[T](); isMessage(t) {
+		if string(payload) == nilMessage {
+			return value, nil
 		}
+		value = reflect.New(t.Elem()).Interface().(T)
+		err = proto.Unmarshal(payload, any(value).(proto.Message))
+		return value, err
 	}
-	if v.Kind() == reflect.Struct {
-		ptr := reflect.New(v.Type())
-		if _, ok := ptr.Interface().(proto.Message); ok {
-			ptr.Elem().Set(v)
-			return ptr.Interface()
-		}
-	}
-	return value
+	err = json.Unmarshal(payload, &value)
+	return value, err
 }
-
-func decodeEntry(body []byte, pttl int64, start time.Time, target reflect.Type) (*entry, error) {
-	var raw record[json.RawMessage]
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("%w: %v", errInvalidRecord, err)
-	}
-	if raw.Value == nil || (raw.Nil && string(raw.Value) != "null") {
-		return nil, errInvalidRecord
-	}
-	var value any
-	if !raw.Nil {
-		dst := reflect.New(target)
-		if message, ok := dst.Interface().(proto.Message); ok {
-			if err := protojson.Unmarshal(raw.Value, message); err != nil {
-				return nil, err
-			}
-			value = message
-		} else if target.Kind() == reflect.Pointer {
-			fresh := reflect.New(target.Elem())
-			if message, ok := fresh.Interface().(proto.Message); ok {
-				if err := protojson.Unmarshal(raw.Value, message); err != nil {
-					return nil, err
-				}
-				dst.Elem().Set(fresh)
-			} else if err := json.Unmarshal(raw.Value, dst.Interface()); err != nil {
-				return nil, err
-			}
-			value = dst.Elem().Interface()
-		} else {
-			if err := json.Unmarshal(raw.Value, dst.Interface()); err != nil {
-				return nil, err
-			}
-			value = dst.Elem().Interface()
-		}
-	}
-	e := &entry{value: value, size: len(body)}
-	if raw.FreshUntil != 0 {
-		e.freshUntil = time.UnixMilli(raw.FreshUntil)
-	}
-	if pttl >= 0 {
-		e.serveUntil = start.Add(time.Duration(pttl) * time.Millisecond)
-	} else if pttl == -1 {
-		if raw.FreshUntil != 0 {
-			return nil, errors.New("cache: expiring entry has no Redis expiry")
-		}
-		e.freshUntil = start.Add(time.Minute)
-		e.serveUntil = e.freshUntil
-	} else {
-		return nil, redis.Nil
-	}
-	if !e.serveUntil.IsZero() && (e.freshUntil.IsZero() || e.freshUntil.After(e.serveUntil)) {
-		e.freshUntil = e.serveUntil
-	}
-	return e, nil
-}
-
-var errInvalidRecord = errors.New("cache: invalid record")

@@ -1,6 +1,8 @@
-// Package cache provides a two-tier read-through cache backed by Redis.
+// Package cache is a typed read-through cache in Redis with stale-while-refresh.
 //
-// Applications own the Redis pool, supply a loader for each read, and call
-// Close when finished. Stale responses and invalidation are best effort. Use an
-// authoritative store for decisions requiring immediate revocation.
+// Applications own the Redis client and supply a loader for each Get. Values
+// are also kept in process memory for at most a minute, and Delete drops
+// them in every process through Redis Pub/Sub. Stale responses and invalidation
+// of other processes are best effort. Use an authoritative store for decisions
+// requiring immediate revocation.
 package cache
